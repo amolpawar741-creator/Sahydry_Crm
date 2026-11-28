@@ -93,6 +93,8 @@ public class Plot
     public string? LayoutUrl { get; set; }
     public string? Remarks { get; set; }
     public DateTime LastUpdated { get; set; } = DateTime.UtcNow;
+    public string? Latitude { get; set; }
+    public string? Longitude { get; set; }
 }
 
 public class CustomerRequirements

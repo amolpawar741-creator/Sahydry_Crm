@@ -23,6 +23,11 @@ builder.Services.AddCors(o => o.AddDefaultPolicy(p => p
     .WithOrigins(builder.Configuration.GetSection("AllowedOrigins").Get<string[]>()!)
     .AllowAnyHeader().AllowAnyMethod()));
 
+builder.Services.AddHttpClient<CustomerPdfService>();
+builder.Services.AddCors(o => o.AddPolicy("ng", p =>
+    p.WithOrigins("http://localhost:4200").AllowAnyHeader().AllowAnyMethod()));
+
+
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(o =>
 {
     o.TokenValidationParameters = new TokenValidationParameters
@@ -34,6 +39,9 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJw
     };
 });
 builder.Services.AddAuthorization();
+
+builder.Services.AddHttpClient<WhatsAppService>();
+builder.Services.AddScoped<CustomerPdfService>();
 
 var app = builder.Build();
 
