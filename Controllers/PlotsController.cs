@@ -11,8 +11,52 @@ public class PlotsController(AppDbContext db) : ControllerBase
     [HttpGet("locations")] public async Task<List<MidcLocation>> Locations(string? district) =>
         await db.MidcLocations.Where(l => district == null || l.District == district).OrderBy(l => l.Name).ToListAsync();
 
-    [HttpPost("locations")] public async Task<MidcLocation> AddLocation(MidcLocation l)
-    { l.Id = 0; db.MidcLocations.Add(l); await db.SaveChangesAsync(); return l; }
+    [HttpPost("locations")]
+    public async Task<MidcLocation> AddLocation(MidcLocation l)
+    {
+        l.Id = 0;
+        db.MidcLocations.Add(l);
+
+        // Automatically add new District & IndustryArea for Customer dropdowns
+        if (!string.IsNullOrWhiteSpace(l.District))
+        {
+            var districtName = l.District.Trim();
+            var district = await db.districts
+                .FirstOrDefaultAsync(d => d.Name.ToLower() == districtName.ToLower());
+
+            if (district == null)
+            {
+                district = new Districts
+                {
+                    Name = districtName,
+                    StateName = "Maharashtra",
+                    IsActive = true
+                };
+                db.districts.Add(district);
+                await db.SaveChangesAsync(); // Save first so district.Id is generated
+            }
+
+            if (!string.IsNullOrWhiteSpace(l.Name))
+            {
+                var areaName = l.Name.Trim();
+                var areaExists = await db.IndustryAreas
+                    .AnyAsync(a => a.DistrictId == district.Id && a.Name.ToLower() == areaName.ToLower());
+
+                if (!areaExists)
+                {
+                    db.IndustryAreas.Add(new IndustryArea
+                    {
+                        Name = areaName,
+                        DistrictId = district.Id,
+                        IsActive = true
+                    });
+                }
+            }
+        }
+
+        await db.SaveChangesAsync();
+        return l;
+    }
 
     [HttpGet("plots")]
     public async Task<IActionResult> Search(int? locationId, string? district, PlotStatus? status, string? category,
@@ -30,7 +74,7 @@ public class PlotsController(AppDbContext db) : ControllerBase
         var rows = await q.OrderBy(p => p.Location!.Name).ThenBy(p => p.PlotNumber).Take(500).ToListAsync();
         return Ok(rows.Select(p => new { p.Id, p.LocationId, Location = p.Location!.Name, p.Location.District, p.PlotNumber,
             p.PlotSeries, p.AreaSqm, p.Category, p.RatePerSqm, Status = p.Status.ToString(), p.IsOfficiallyVerified,
-            p.Remarks, p.LastUpdated, TotalValue = p.AreaSqm * p.RatePerSqm,p.Latitude,p.Longitude }));
+            p.Remarks, p.LastUpdated, TotalValue = p.AreaSqm * p.RatePerSqm }));
     }
 
     [HttpPost("plots")]
@@ -48,7 +92,7 @@ public class PlotsController(AppDbContext db) : ControllerBase
         e.PlotNumber = p.PlotNumber; e.PlotSeries = p.PlotSeries; e.AreaSqm = p.AreaSqm; e.Category = p.Category;
         e.RatePerSqm = p.RatePerSqm; e.Status = p.Status; e.IsOfficiallyVerified = p.IsOfficiallyVerified;
         e.Remarks = p.Remarks; e.LayoutUrl = p.LayoutUrl; e.LastUpdated = DateTime.UtcNow;
-        e.Latitude = p.Latitude;e.Longitude = p.Longitude;
+       
         await db.SaveChangesAsync(); return NoContent();
     }
 }

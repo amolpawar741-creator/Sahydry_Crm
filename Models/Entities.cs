@@ -68,14 +68,26 @@ public class Customer
 
 public class MidcLocation
 {
+    //public int Id { get; set; }
+    //public string State { get; set; } = "Maharashtra";
+    //[Required] public string District { get; set; } = "";
+    //[Required] public string Name { get; set; } = "";
+    //public string? Phase { get; set; }
+    //public string? IndustrialArea { get; set; }
+    //public string? RegionalOffice { get; set; }
+    //public string? ContactDetails { get; set; }
+    //public string? Latitude { get; set; }
+    //public string? Longitude { get; set; }
+
+
+
     public int Id { get; set; }
-    public string State { get; set; } = "Maharashtra";
-    [Required] public string District { get; set; } = "";
-    [Required] public string Name { get; set; } = "";
+    public string District { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
     public string? Phase { get; set; }
-    public string? IndustrialArea { get; set; }
-    public string? RegionalOffice { get; set; }
-    public string? ContactDetails { get; set; }
+    public decimal? Latitude { get; set; }
+    public decimal? Longitude { get; set; }
+    public ICollection<Plot> Plots { get; set; } = new List<Plot>();
 }
 
 public class Plot
@@ -93,8 +105,7 @@ public class Plot
     public string? LayoutUrl { get; set; }
     public string? Remarks { get; set; }
     public DateTime LastUpdated { get; set; } = DateTime.UtcNow;
-    public string? Latitude { get; set; }
-    public string? Longitude { get; set; }
+   
 }
 
 public class CustomerRequirements

@@ -16,6 +16,8 @@ public class AppDbContext : DbContext
     public DbSet<Payment> Payments => Set<Payment>();
     public DbSet<DocumentFile> Documents => Set<DocumentFile>();
     public DbSet<AuditLog> AuditLogs => Set<AuditLog>();
+    public DbSet<Districts> districts => Set<Districts>();
+    public DbSet<IndustryArea> IndustryAreas => Set<IndustryArea>();
 
     protected override void ConfigureConventions(ModelConfigurationBuilder c) =>
         c.Properties<decimal>().HavePrecision(14, 2);
