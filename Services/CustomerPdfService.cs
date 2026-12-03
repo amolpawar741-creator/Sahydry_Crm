@@ -9,6 +9,7 @@ namespace ShaydreCrm.Api.Services
 {
     public class CustomerPdfService
     {
+     
         // =====================================================
         //  FIXED VALUES - change here when plot / rates change
         // =====================================================
@@ -26,6 +27,37 @@ namespace ShaydreCrm.Api.Services
         const decimal MidcRate = 6303m;
         const decimal FeeRate = 4697m;
 
+
+        // Values pulled from the DB for this customer
+        private sealed record PlotInfo(
+            string IndustrialArea,
+            string PlotNo,
+            string Process,
+            decimal AreaSqm,
+            decimal MidcRate,
+            decimal FeeRate);
+
+        private static PlotInfo ToPlotInfo(Quotation q, string process)
+        {
+            var loc = q.Plot?.Location;
+
+            var area = !string.IsNullOrWhiteSpace(loc?.IndustrialArea)
+                ? loc!.IndustrialArea!
+                : string.Join(" ", new[] { loc?.Name, loc?.Phase }.Where(x => !string.IsNullOrWhiteSpace(x)));
+
+            var plotNo = string.Join(" ", new[] { q.Plot?.PlotNumber, q.Plot?.PlotSeries }
+                .Where(x => !string.IsNullOrWhiteSpace(x)));
+
+            return new PlotInfo(
+                Or(area, "____________________"),
+                Or(plotNo, "____________________"),
+                process,
+                q.AreaSqm > 0 ? q.AreaSqm : q.Plot?.AreaSqm ?? 0m,
+                q.MidcRate > 0 ? q.MidcRate : q.Plot?.RatePerSqm ?? 0m,
+                q.ConsultancyRate);
+        }
+
+
         static readonly (string Stage, string Milestone, int Pct)[] Milestones =
         {
             ("1", "MOU Signing / Work Commencement", 5),
@@ -35,15 +67,24 @@ namespace ShaydreCrm.Api.Services
             ("5", "Final Coordination / Possession Support", 15),
         };
 
-        public byte[] Build(Customer c)
+        public byte[] Build(Customer c, Quotation q, string process = "Direct Allotment")
         {
+          
+
             QuestPDF.Settings.License = LicenseType.Community;
-            // Customer-entered text (names, address) may contain characters Lato lacks;
-            // don't fail the whole PDF because of one glyph.
             QuestPDF.Settings.ThrowOnMissingTextGlyphs = false;
+
+            var plot = ToPlotInfo(q, process);
+            var AreaSqm = plot.AreaSqm;
+            var MidcRate = plot.MidcRate;
+            var FeeRate = plot.FeeRate;
+            var IndustrialArea = plot.IndustrialArea;
+            var PlotNo = plot.PlotNo;
+            var Process = plot.Process;
 
             var midcValue = AreaSqm * MidcRate;
             var totalFee = AreaSqm * FeeRate;
+
 
             var clientName = Or(c.CompanyName, "____________________");
             var clientAddress = string.Join(", ",
