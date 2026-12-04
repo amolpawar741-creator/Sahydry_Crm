@@ -9,10 +9,11 @@ namespace ShaydreCrm.Api.Controllers;
 [ApiController, Authorize, Route("api")]
 public class PlotsController(AppDbContext db) : ControllerBase
 {
-    [HttpGet("locations")] public async Task<List<MidcLocation>> Locations(string? district) =>
+    
+    [HttpGet] public async Task<List<MidcLocation>> Locations(string? district) =>
         await db.MidcLocations.Where(l => district == null || l.District == district).OrderBy(l => l.Name).ToListAsync();
 
-    [HttpPost("locations")]
+    [HttpPost]//("locations")
     public async Task<MidcLocation> AddLocation(MidcLocation l)
     {
         l.Id = 0;
