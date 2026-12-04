@@ -36,8 +36,13 @@ public class PlotsController(AppDbContext db) : ControllerBase
         if (string.IsNullOrWhiteSpace(l.Name))
             return BadRequest(new { message = "Location name is required." });
 
-        if (await db.MidcLocations.AnyAsync(x => x.Name.ToLower() == l.Name.ToLower() && x.District == l.District))
-            return Conflict(new { message = "This MIDC location already exists in the district." });
+        // If it already exists, reuse it (so the page can carry on and save the plot) instead of returning 409
+        var nameLower = l.Name.ToLower();
+        var districtLower = (l.District ?? "").ToLower();
+        var existing = await db.MidcLocations.AsNoTracking().FirstOrDefaultAsync(x =>
+            x.Name.ToLower() == nameLower && (x.District ?? "").ToLower() == districtLower);
+        if (existing != null)
+            return Ok(existing);
 
         db.MidcLocations.Add(l);
         await SyncDistrictAndAreaAsync(l);
