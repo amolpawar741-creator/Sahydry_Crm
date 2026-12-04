@@ -62,7 +62,18 @@ using (var scope = app.Services.CreateScope())          // seed first admin
     app.UseSwagger(); app.UseSwaggerUI(c =>
     {       
         c.RoutePrefix = "swagger";
-    }); 
+    });
+
+app.Use(async (ctx, next) =>
+{
+    try { await next(); }
+    catch (Exception ex)
+    {
+        ctx.Response.StatusCode = 500;
+        ctx.Response.Headers["Access-Control-Allow-Origin"] = "*"; // temporary, so the browser shows the body
+        await ctx.Response.WriteAsync(ex.ToString());
+    }
+});
 //}
 //app.UseHttpsRedirection();
 app.UseDefaultFiles(); // Serves index.html by default
