@@ -1,4 +1,7 @@
 using System.ComponentModel.DataAnnotations;
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 namespace ShaydreCrm.Api.Models;
 
 public enum PipelineStage : byte
@@ -76,8 +79,8 @@ public class MidcLocation
     public string? IndustrialArea { get; set; }
     public string? RegionalOffice { get; set; }
     public string? ContactDetails { get; set; }
-    public string? Latitude { get; set; }
-    public string? Longitude { get; set; }
+    [JsonConverter(typeof(FlexibleStringConverter))] public string? Latitude { get; set; }
+    [JsonConverter(typeof(FlexibleStringConverter))] public string? Longitude { get; set; }
 
 
 
@@ -192,6 +195,19 @@ public class DocumentFile
     public string StoredPath { get; set; } = "";
     public long SizeBytes { get; set; }
     public DateTime UploadedAt { get; set; } = DateTime.UtcNow;
+}
+public class FlexibleStringConverter : JsonConverter<string?>
+{
+    public override string? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
+        reader.TokenType switch
+        {
+            JsonTokenType.Number => reader.GetDouble().ToString(CultureInfo.InvariantCulture),
+            JsonTokenType.Null => null,
+            _ => reader.GetString()
+        };
+
+    public override void Write(Utf8JsonWriter writer, string? value, JsonSerializerOptions options) =>
+        writer.WriteStringValue(value);
 }
 
 public class AuditLog
