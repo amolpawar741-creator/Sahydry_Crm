@@ -6,7 +6,7 @@ using ShaydreCrm.Api.Models;
 namespace ShaydreCrm.Api.Controllers;
 
 
-[ApiController, Authorize, Route("api/Plots")]
+[ApiController, Authorize, Route("api")]
 public class PlotsController(AppDbContext db) : ControllerBase
 {
     [HttpGet("locations")] public async Task<List<MidcLocation>> Locations(string? district) =>
