@@ -36,6 +36,7 @@ builder.Services.AddHttpClient<IWhatsAppService, WhatsAppService>();
 
 builder.Services.AddScoped<MouNotificationService>();
 builder.Services.AddHttpClient<MidcLandBankScraperService>();
+builder.Services.AddHttpClient<MidcGisService>();
 
 
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(o =>

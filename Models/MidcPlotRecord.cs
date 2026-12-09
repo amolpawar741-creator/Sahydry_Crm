@@ -29,5 +29,7 @@ namespace ShaydreCrm.Api.Models
         public string GisUrl { get; set; } = string.Empty;
 
         public DateTime LastSyncedAt { get; set; } = DateTime.UtcNow;
+        public double? AreaSqm { get; set; }
+        public double? RatePerSqm { get; set; }
     }
 }

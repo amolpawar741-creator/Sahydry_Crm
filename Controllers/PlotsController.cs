@@ -11,44 +11,76 @@ public class PlotsController(AppDbContext db) : ControllerBase
     // ---------- Cascading dropdowns (from MidcPlotRecords) ----------
     private const string NoDistrict = "District not set";
 
-    // Uses the record's District; if blank, looks it up from your IndustryAreas master
+    // MIDC records first, then manually entered locations. The first spelling of a name wins.
     private async Task<List<(string District, string Area)>> DistrictAreasAsync()
     {
         var pairs = await db.MidcPlotRecords.AsNoTracking()
             .Where(r => r.IndustrialArea != null && r.IndustrialArea != "")
             .Select(r => new { r.District, r.IndustrialArea }).Distinct().ToListAsync();
 
+        // Uses the record's District; if blank, looks it up from your IndustryAreas master
         var master = await (from a in db.IndustryAreas
                             join d in db.districts on a.DistrictId equals d.Id
                             select new { Area = a.Name, District = d.Name }).ToListAsync();
         var lookup = master.GroupBy(x => x.Area.Trim(), StringComparer.OrdinalIgnoreCase)
             .ToDictionary(g => g.Key, g => g.First().District, StringComparer.OrdinalIgnoreCase);
 
-        return pairs.Select(p => (
+        var fromRecords = pairs.Select(p => (
             !string.IsNullOrWhiteSpace(p.District) ? p.District
                 : lookup.GetValueOrDefault(p.IndustrialArea.Trim(), NoDistrict),
-            p.IndustrialArea)).ToList();
+            p.IndustrialArea));
+
+        var manual = (await db.MidcLocations.AsNoTracking()
+            .Select(l => new { l.District, Area = l.IndustrialArea ?? l.Name }).Distinct().ToListAsync())
+            .Where(l => !string.IsNullOrWhiteSpace(l.District) && !string.IsNullOrWhiteSpace(l.Area))
+            .Select(l => (l.District.Trim(), l.Area.Trim()));
+
+        return fromRecords.Concat(manual).ToList();
     }
+
+    private static List<string> Distinct(IEnumerable<string> names) =>
+        names.GroupBy(x => x, StringComparer.OrdinalIgnoreCase).Select(g => g.First())
+            .OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
 
     [HttpGet("plot-options/districts")]
     public async Task<IActionResult> MidcDistricts() =>
-        Ok((await DistrictAreasAsync()).Select(x => x.District).Distinct().OrderBy(x => x).ToList());
+        Ok(Distinct((await DistrictAreasAsync()).Select(x => x.District)));
 
     [HttpGet("plot-options/areas")]
     public async Task<IActionResult> MidcAreas(string district) =>
-        Ok((await DistrictAreasAsync()).Where(x => x.District == district)
-            .Select(x => x.Area).Distinct().OrderBy(x => x).ToList());
+        Ok(Distinct((await DistrictAreasAsync())
+            .Where(x => string.Equals(x.District, district, StringComparison.OrdinalIgnoreCase)).Select(x => x.Area)));
 
     [HttpGet("plot-options/plots")]
     public async Task<IActionResult> MidcPlots(string area)
     {
         var rows = await db.MidcPlotRecords.AsNoTracking().Where(r => r.IndustrialArea == area)
-            .Select(r => new { r.PlotNumber, r.GisUrl }).ToListAsync();
+            .Select(r => new { r.PlotNumber, r.GisUrl, r.AreaSqm, r.RatePerSqm }).ToListAsync();
 
-        // one entry per plot, preferring the one that has a GIS link
-        return Ok(rows.GroupBy(r => r.PlotNumber)
-            .Select(g => new { PlotNumber = g.Key, GisUrl = g.Select(x => x.GisUrl).FirstOrDefault(u => !string.IsNullOrEmpty(u)) })
-            .OrderBy(x => x.PlotNumber));
+        // plots typed in manually earlier (the Phase column holds the plot number)
+        var manual = await db.MidcLocations.AsNoTracking()
+            .Where(l => (l.IndustrialArea ?? l.Name) == area && l.Phase != null && l.Phase != "")
+            .Select(l => new
+            {
+                PlotNumber = l.Phase!,
+                GisUrl = (string?)null,
+                AreaSqm = (double?)null,
+                RatePerSqm = (double?)null
+            }).ToListAsync();
+
+        // one entry per plot, preferring the row that has a GIS link, area and rate
+        return Ok(rows
+            .Select(r => new { r.PlotNumber, GisUrl = (string?)r.GisUrl, r.AreaSqm, r.RatePerSqm })
+            .Concat(manual)
+            .GroupBy(r => r.PlotNumber, StringComparer.OrdinalIgnoreCase)
+            .Select(g => new
+            {
+                PlotNumber = g.First().PlotNumber,
+                GisUrl = g.Select(x => x.GisUrl).FirstOrDefault(u => !string.IsNullOrEmpty(u)),
+                AreaSqm = g.Select(x => x.AreaSqm).FirstOrDefault(v => v > 0),
+                RatePerSqm = g.Select(x => x.RatePerSqm).FirstOrDefault(v => v > 0)
+            })
+            .OrderBy(x => x.PlotNumber, StringComparer.OrdinalIgnoreCase));
     }
 
     // ---------- MIDC Locations ----------
@@ -115,7 +147,7 @@ public class PlotsController(AppDbContext db) : ControllerBase
 
     private async Task SyncDistrictAndAreaAsync(MidcLocation l)
     {
-        if (string.IsNullOrWhiteSpace(l.District)) return;
+        if (string.IsNullOrWhiteSpace(l.District) || l.District == NoDistrict) return;
         var districtName = l.District.Trim();
         var district = await db.districts.FirstOrDefaultAsync(d => d.Name.ToLower() == districtName.ToLower());
         if (district == null)

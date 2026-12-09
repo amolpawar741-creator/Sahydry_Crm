@@ -2,6 +2,7 @@
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using ShaydreCrm.Api.Data;
+using ShaydreCrm.Api.Models;
 using ShaydreCrm.Api.Services;
 
 namespace ShaydreCrm.Api.Controllers
@@ -50,6 +51,149 @@ namespace ShaydreCrm.Api.Controllers
             }
             _ = Task.Run(() => RunSyncAsync(status));
             return Accepted(status);
+        }
+
+        // POST: api/midc/sync-gis -> adds vacant plots from the GIS portal that the land bank does not list
+        // and fills in area / rate / GIS link on plots that are missing them
+        [HttpPost("sync-gis")]
+        public IActionResult StartGisSync()
+        {
+            SyncStatus status;
+            lock (Gate)
+            {
+                if (_status.Running) return Conflict(new { message = "A sync is already running." });
+                status = _status = new SyncStatus { Running = true, StartedAt = DateTime.UtcNow, Message = "Starting GIS sync..." };
+            }
+            _ = Task.Run(() => RunGisSyncAsync(status));
+            return Accepted(status);
+        }
+
+        private async Task RunGisSyncAsync(SyncStatus status)
+        {
+            try
+            {
+                using var scope = _scopeFactory.CreateScope();
+                var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+                var gis = scope.ServiceProvider.GetRequiredService<MidcGisService>();
+                db.ChangeTracker.AutoDetectChangesEnabled = false;
+
+                status.Message = "Reading industrial areas...";
+                var areaInfo = (await gis.GetAreasAsync()).GroupBy(a => a.IaCode).ToDictionary(g => g.Key, g => g.First());
+
+                // plots already saved: key -> which details the row already has
+                status.Message = "Checking saved plots...";
+                var saved = (await db.MidcPlotRecords.AsNoTracking()
+                        .Select(x => new { x.IaCode, x.PlotNumber, x.PropertyId, x.AreaSqm, x.RatePerSqm }).ToListAsync())
+                    .GroupBy(x => $"{x.IaCode}|{(x.PlotNumber ?? "").Trim().ToLowerInvariant()}")
+                    .ToDictionary(g => g.Key, g => (
+                        HasLink: g.Any(x => !string.IsNullOrEmpty(x.PropertyId)),
+                        HasArea: g.Any(x => x.AreaSqm != null),
+                        HasRate: g.Any(x => x.RatePerSqm != null)));
+
+                var plots = await gis.GetVacantPlotsAsync(m => status.Message = m);
+
+                // only plots that are new, or that still lack a GIS link / area / rate, are processed
+                var todo = plots.Where(p =>
+                {
+                    if (!saved.TryGetValue($"{p.IaCode}|{p.PlotNumber.ToLowerInvariant()}", out var s)) return true;
+                    return (!s.HasLink && !string.IsNullOrEmpty(p.PropertyId))
+                        || (!s.HasArea && p.Area > 0)
+                        || (!s.HasRate && p.Rate > 0);
+                }).ToList();
+                int skipped = plots.Count - todo.Count;
+                var groups = todo.GroupBy(p => p.IaCode).ToList();
+
+                foreach (var g in groups)
+                {
+                    string code = g.Key.ToString();
+                    status.Message = $"Saving {g.First().IaName} ({status.PagesRead + 1} of {groups.Count})...";
+                    areaInfo.TryGetValue(g.Key, out var info);
+
+                    var existing = await db.MidcPlotRecords.Where(x => x.IaCode == code).ToListAsync();
+                    var byPlot = existing.GroupBy(x => (x.PlotNumber ?? "").Trim().ToLowerInvariant())
+                        .ToDictionary(k => k.Key, k => k.First());
+
+                    // keep the land bank's spelling when we already have it
+                    var known = existing.FirstOrDefault();
+                    string area = known?.IndustrialArea ?? (info?.IaName is { Length: > 0 } n ? n : g.First().IaName);
+                    string district = !string.IsNullOrEmpty(known?.District) ? known!.District
+                        : !string.IsNullOrEmpty(info?.District) ? info!.District : g.First().District;
+                    string office = existing.Select(x => x.RegionalOffice).FirstOrDefault(o => !string.IsNullOrEmpty(o)) ?? info?.Office ?? "";
+
+                    var added = new HashSet<string>();
+                    foreach (var p in g)
+                    {
+                        string key = p.PlotNumber.ToLowerInvariant();
+                        if (added.Contains(key)) continue;
+                        string gisUrl = string.IsNullOrEmpty(p.PropertyId) ? ""
+                            : $"https://gis.midcindia.org/MIDCGISPortal/?IACode={p.IaCode}&PropertyId={Uri.EscapeDataString(p.PropertyId)}";
+
+                        if (byPlot.TryGetValue(key, out var e))
+                        {
+                            bool changed = false;
+                            if (string.IsNullOrEmpty(e.PropertyId) && !string.IsNullOrEmpty(p.PropertyId))
+                            {
+                                e.PropertyId = p.PropertyId; e.GisUrl = gisUrl; changed = true;
+                            }
+                            if (e.AreaSqm == null && p.Area > 0) { e.AreaSqm = p.Area; changed = true; }
+                            if (e.RatePerSqm == null && p.Rate > 0) { e.RatePerSqm = p.Rate; changed = true; }
+
+                            if (changed)
+                            {
+                                e.LastSyncedAt = DateTime.UtcNow;
+                                db.Entry(e).State = EntityState.Modified;
+                                status.Updated++;
+                            }
+                            continue;
+                        }
+
+                        added.Add(key);
+                        db.MidcPlotRecords.Add(new MidcPlotRecord
+                        {
+                            RegionalOffice = office,
+                            District = district,
+                            IndustrialArea = area,
+                            PlotNumber = p.PlotNumber,
+                            IaCode = code,
+                            PropertyId = p.PropertyId ?? "",
+                            GisUrl = gisUrl,
+                            AreaSqm = p.Area > 0 ? p.Area : null,
+                            RatePerSqm = p.Rate > 0 ? p.Rate : null,
+                            LastSyncedAt = DateTime.UtcNow
+                        });
+                        status.Inserted++;
+                    }
+
+                    await db.SaveChangesAsync();
+                    db.ChangeTracker.Clear();
+                    status.PagesRead++;
+                }
+
+                // fill blank regional office / district on saved rows (does nothing when none are blank)
+                status.Message = "Filling regional offices...";
+                foreach (var a in areaInfo.Values)
+                {
+                    string code = a.IaCode.ToString();
+                    if (a.Office.Length > 0)
+                        await db.MidcPlotRecords.Where(x => x.IaCode == code && (x.RegionalOffice == null || x.RegionalOffice == ""))
+                            .ExecuteUpdateAsync(s => s.SetProperty(x => x.RegionalOffice, a.Office));
+                    if (a.District.Length > 0)
+                        await db.MidcPlotRecords.Where(x => x.IaCode == code && (x.District == null || x.District == ""))
+                            .ExecuteUpdateAsync(s => s.SetProperty(x => x.District, a.District));
+                }
+
+                status.Message = $"GIS sync complete: {plots.Count} vacant plots read, {skipped} already up to date, {status.Inserted} added, {status.Updated} updated.";
+            }
+            catch (Exception ex)
+            {
+                status.Failed = true;
+                status.Message = "GIS sync failed: " + (ex.InnerException?.Message ?? ex.Message);
+            }
+            finally
+            {
+                status.Running = false;
+                status.FinishedAt = DateTime.UtcNow;
+            }
         }
 
         // GET: api/midc/sync/status
@@ -124,20 +268,27 @@ namespace ShaydreCrm.Api.Controllers
         [HttpGet("summary")]
         public async Task<IActionResult> GetSummary()
         {
+            // grouped by area code (a short key) so the query stays light on the shared database
             var areas = await _context.MidcPlotRecords.AsNoTracking()
-                .GroupBy(x => new { x.RegionalOffice, x.District, x.IndustrialArea })
+                .GroupBy(x => x.IaCode)
                 .Select(g => new
                 {
-                    g.Key.RegionalOffice,
-                    g.Key.District,
-                    g.Key.IndustrialArea,
+                    RegionalOffice = g.Max(x => x.RegionalOffice),
+                    District = g.Max(x => x.District),
+                    IndustrialArea = g.Max(x => x.IndustrialArea),
                     Plots = g.Count(),
                     WithGis = g.Sum(x => x.PropertyId != null && x.PropertyId != "" ? 1 : 0)
                 })
-                .OrderBy(x => x.IndustrialArea).ToListAsync();
+                .ToListAsync();
 
             var lastSyncedAt = await _context.MidcPlotRecords.MaxAsync(x => (DateTime?)x.LastSyncedAt);
-            return Ok(new { total = areas.Sum(a => a.Plots), withGis = areas.Sum(a => a.WithGis), lastSyncedAt, areas });
+            return Ok(new
+            {
+                total = areas.Sum(a => a.Plots),
+                withGis = areas.Sum(a => a.WithGis),
+                lastSyncedAt,
+                areas = areas.OrderBy(a => a.IndustrialArea)
+            });
         }
 
         // GET: api/midc/areas -> Returns Regional Offices & Industrial Areas for Angular
