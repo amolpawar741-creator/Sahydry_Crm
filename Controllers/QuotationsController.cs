@@ -17,7 +17,7 @@ public class QuotationsController(AppDbContext db) : ControllerBase
             .Where(q => customerId == null || q.CustomerId == customerId).OrderByDescending(q => q.Id).Take(300).ToListAsync();
         return Ok(rows.Select(q => {
             var paid = q.Payments.Sum(p => p.Amount) + 0m;
-            return new { q.Id, q.QuotationNo, q.QuotationDate, Customer = q.Customer!.CompanyName, q.AreaSqm, q.PlotValue,
+            return new { q.Id, q.QuotationNo, q.QuotationDate, Customer = q.Customer!.CompanyName,q.CustomerId, q.AreaSqm, q.PlotValue,
                 q.ConsultancyFee, q.GstAmount, q.GrandTotal, q.AdvanceAmount, Paid = paid,
                 Outstanding = q.GrandTotal - q.AdvanceAmount - paid,
                 PaymentStatus = q.GrandTotal - q.AdvanceAmount - paid <= 0 ? "Paid" : paid + q.AdvanceAmount > 0 ? "Partial" : "Unpaid" };
@@ -31,7 +31,13 @@ public class QuotationsController(AppDbContext db) : ControllerBase
         var grand = d.AreaSqm * d.ConsultancyRate * (1 + d.GstPercent / 100);
         if (d.AdvanceAmount > grand) return BadRequest(new { message = "Advance cannot exceed the total payable." });
         if (!await db.Customers.AnyAsync(c => c.Id == d.CustomerId)) return NotFound();
-        var q = new Quotation { CustomerId = d.CustomerId, PlotId = d.PlotId, AreaSqm = d.AreaSqm, MidcRate = d.MidcRate,
+
+        if (d.PlotId != null && !await db.Plots.AnyAsync(p => p.Id == d.PlotId &&
+        db.Customers.Any(c => c.Id == d.CustomerId && c.MidcLocationId == p.LocationId)))
+            return BadRequest(new { message = "This plot is not linked to the selected customer." });
+
+        var q = new Quotations
+        { CustomerId = d.CustomerId, PlotId = d.PlotId, AreaSqm = d.AreaSqm, MidcRate = d.MidcRate,
             ConsultancyRate = d.ConsultancyRate, GstPercent = d.GstPercent, AdvanceAmount = d.AdvanceAmount,
             PaymentTerms = d.PaymentTerms, ValidUntil = d.ValidUntil, Remarks = d.Remarks };
         db.Quotations.Add(q);
@@ -102,5 +108,20 @@ public class QuotationsController(AppDbContext db) : ControllerBase
             page.Footer().AlignCenter().Text(t => { t.Span("Page "); t.CurrentPageNumber(); });
         })).GeneratePdf();
         return File(bytes, "application/pdf", $"{q.QuotationNo}.pdf");
+    }
+    // Only the plot(s) linked to the selected customer
+    [HttpGet("customer-plots/{customerId:int}")]
+    public async Task<IActionResult> CustomerPlots(int customerId)
+    {
+        var locationId = await db.Customers.Where(c => c.Id == customerId)
+            .Select(c => c.MidcLocationId).FirstOrDefaultAsync();
+        if (locationId is null) return Ok(Array.Empty<object>());
+
+        var plots = await db.Plots.AsNoTracking()
+            .Where(p => p.LocationId == locationId)
+            .OrderBy(p => p.PlotNumber)
+            .Select(p => new { p.Id, Location = p.Location!.Name, p.PlotNumber, p.AreaSqm, p.RatePerSqm, p.Category })
+            .ToListAsync();
+        return Ok(plots);
     }
 }

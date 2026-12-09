@@ -13,14 +13,17 @@ public enum PipelineStage : byte
 public enum FollowUpType : byte { Call = 1, WhatsApp, Meeting, Email, SiteVisit }
 public enum PlotStatus : byte { Vacant = 1, AvailableForApplication, UnderProcess, Reserved, Allotted, NotAvailable, VerificationPending }
 
-public class AdminUser
+public class LoginNames
 {
     public int Id { get; set; }
     [MaxLength(60)] public string Username { get; set; } = "";
     public string PasswordHash { get; set; } = "";
     [MaxLength(120)] public string FullName { get; set; } = "";
-    public string Role { get; set; } = "Admin";
+    public string Role { get; set; } = "Admin";          // "Admin" | "Agent"
     public bool IsActive { get; set; } = true;
+
+    public int? AgentId { get; set; }                     // NEW: links an "Agent" login to its Agent row
+    public Agent? Agent { get; set; }                     // NEW: optional navigation
 }
 
 public class Agent
@@ -52,6 +55,8 @@ public class Customer
     public string? District { get; set; }
     public string? State { get; set; }
     public string? IndustryType { get; set; }
+    public string? IndustryArea { get; set; }
+    public string? PlotNumber { get; set; }
     [MaxLength(15)] public string? GstNumber { get; set; }
     [MaxLength(10)] public string? PanNumber { get; set; }
     public string? Website { get; set; }
@@ -67,6 +72,8 @@ public class Customer
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public List<CustomerRequirements> Requirements { get; set; } = new();
     public List<FollowUp> FollowUps { get; set; } = new();
+    public int? MidcLocationId { get; set; }
+    public MidcLocation? MidcLocation { get; set; }
 }
 
 public class MidcLocation
@@ -152,7 +159,7 @@ public class FollowUp
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
 }
 
-public class Quotation
+public class Quotations
 {
     public int Id { get; set; }
     public string QuotationNo { get; set; } = "";        // computed

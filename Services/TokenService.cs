@@ -7,7 +7,7 @@ namespace ShaydreCrm.Api.Services;
 
 public class TokenService(IConfiguration cfg)
 {
-    public LoginResponse Create(AdminUser u)
+    public LoginResponse Create(LoginNames u)
     {
         var expires = DateTime.UtcNow.AddMinutes(cfg.GetValue("Jwt:ExpiryMinutes", 30));
         var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(cfg["Jwt:Key"]!));

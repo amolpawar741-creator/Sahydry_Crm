@@ -37,7 +37,7 @@ namespace ShaydreCrm.Api.Services
             decimal MidcRate,
             decimal FeeRate);
 
-        private static PlotInfo ToPlotInfo(Quotation q, string process)
+        private static PlotInfo ToPlotInfo(Quotations q, string process)
         {
             var loc = q.Plot?.Location;
 
@@ -67,7 +67,7 @@ namespace ShaydreCrm.Api.Services
             ("5", "Final Coordination / Possession Support", 15),
         };
 
-        public byte[] Build(Customer c, Quotation q, string process = "Direct Allotment")
+        public byte[] Build(Customer c, Quotations q, string process = "Direct Allotment")
         {
           
 

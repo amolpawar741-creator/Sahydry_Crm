@@ -60,8 +60,27 @@ public class CustomersController(AppDbContext db) : ControllerBase
         var e = await db.Customers.FindAsync(id); if (e is null) return NotFound();
         db.Entry(e).CurrentValues.SetValues(new
         {
-            c.CompanyName, c.ContactPerson, c.Designation, c.Mobile, c.AltMobile, c.Email, c.Address, c.City,
-            c.District, c.State, c.IndustryType, c.GstNumber, c.PanNumber, c.Website, c.LeadSource, c.AgentId
+            c.CustomerCode,
+            c.CompanyName,
+            c.ContactPerson,
+            c.Designation,
+            c.Mobile,
+            c.AltMobile,
+            c.Email,
+            c.Address,
+            c.City,
+            c.District,
+            c.IndustryArea,
+            c.PlotNumber,
+            c.State,
+            c.IndustryType,
+            c.Website,
+            c.LeadSource,
+            c.EnquiryDate,
+            c.AgentId,
+            // the form does not send these, so keep the stored values
+            GstNumber = c.GstNumber ?? e.GstNumber,
+            PanNumber = c.PanNumber ?? e.PanNumber
         });
         db.AuditLogs.Add(new AuditLog { UserName = User.Identity?.Name, Action = "Update", Entity = "Customer", EntityId = id });
         await db.SaveChangesAsync(); return NoContent();
@@ -104,11 +123,21 @@ public class CustomersController(AppDbContext db) : ControllerBase
                      && (r.RequiredDistrict == null || p.Location!.District == r.RequiredDistrict))
             .OrderBy(p => Math.Abs(p.AreaSqm - r.RequiredAreaSqm)).Take(30).ToListAsync();
         return Ok(rows.Select(p => new {
-            p.Id, Location = p.Location!.Name, p.Location.District, p.PlotNumber, p.Category,
-            AvailableArea = p.AreaSqm, r.RequiredAreaSqm, AreaDifference = p.AreaSqm - r.RequiredAreaSqm,
-            p.RatePerSqm, EstimatedCost = p.AreaSqm * p.RatePerSqm, Status = p.Status.ToString(), p.IsOfficiallyVerified,
+            p.Id,
+            Location = p.Location!.Name,
+            p.Location.District,
+            p.PlotNumber,
+            p.Category,
+            AvailableArea = p.AreaSqm,
+            r.RequiredAreaSqm,
+            AreaDifference = p.AreaSqm - r.RequiredAreaSqm,
+            p.RatePerSqm,
+            EstimatedCost = p.AreaSqm * p.RatePerSqm,
+            Status = p.Status.ToString(),
+            p.IsOfficiallyVerified,
             MatchStatus = r.Budget != null && p.AreaSqm * p.RatePerSqm > r.Budget ? "Over budget"
-                        : p.AreaSqm <= max ? "Good match" : "Partial match" }));
+                        : p.AreaSqm <= max ? "Good match" : "Partial match"
+        }));
     }
 
     [HttpGet("export")]
@@ -116,7 +145,7 @@ public class CustomersController(AppDbContext db) : ControllerBase
     {
         var rows = await Filter(search, stage, agentId, district).Include(c => c.Agent).OrderBy(c => c.Id).ToListAsync();
         using var wb = new XLWorkbook(); var ws = wb.AddWorksheet("Customers");
-        string[] h = { "Code", "Company", "Contact", "Mobile", "Email", "District", "Agent", "Stage", "Next follow-up" };
+        string[] h = { "Code", "Company", "Contact", "Mobile", "Email", "District", "Agent", "Stage", "Next follow-up", "MIDC area", "Plot number" };
         for (int i = 0; i < h.Length; i++) ws.Cell(1, i + 1).SetValue(h[i]).Style.Font.Bold = true;
         for (int r = 0; r < rows.Count; r++)
         {
@@ -125,6 +154,7 @@ public class CustomersController(AppDbContext db) : ControllerBase
             ws.Cell(n, 4).SetValue(c.Mobile); ws.Cell(n, 5).SetValue(c.Email ?? ""); ws.Cell(n, 6).SetValue(c.District ?? "");
             ws.Cell(n, 7).SetValue(c.Agent?.Name ?? ""); ws.Cell(n, 8).SetValue(c.Stage.ToString());
             ws.Cell(n, 9).SetValue(c.NextFollowUpDate?.ToString("dd-MMM-yyyy") ?? "");
+            ws.Cell(n, 10).SetValue(c.IndustryArea ?? ""); ws.Cell(n, 11).SetValue(c.PlotNumber ?? "");
         }
         ws.Columns().AdjustToContents();
         var ms = new MemoryStream(); wb.SaveAs(ms); ms.Position = 0;

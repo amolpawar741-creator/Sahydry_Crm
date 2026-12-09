@@ -23,12 +23,20 @@ builder.Services.AddCors(o => o.AddDefaultPolicy(p => p
     .WithOrigins(builder.Configuration.GetSection("AllowedOrigins").Get<string[]>()!)
     .AllowAnyHeader().AllowAnyMethod()));
 
+builder.Services.AddHttpClient();
+builder.Services.AddScoped<MouNotificationService>();
+builder.Services.AddScoped<IMouPdfProvider, MouPdfProvider>();
+
 builder.Services.AddHttpClient<CustomerPdfService>();
 
 builder.Services.Configure<WhatsAppSettings>(
     builder.Configuration.GetSection("WhatsAppSettings"));
 
 builder.Services.AddHttpClient<IWhatsAppService, WhatsAppService>();
+
+builder.Services.AddScoped<MouNotificationService>();
+builder.Services.AddHttpClient<MidcLandBankScraperService>();
+
 
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(o =>
 {
@@ -50,9 +58,9 @@ var app = builder.Build();
 using (var scope = app.Services.CreateScope())          // seed first admin
 {
     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-    if (!db.AdminUsers.Any())
+    if (!db.LoginNames.Any())
     {
-        db.AdminUsers.Add(new AdminUser { Username = "admin", FullName = "Company Admin",
+        db.LoginNames.Add(new LoginNames { Username = "admin", FullName = "Company Admin",
             PasswordHash = BCrypt.Net.BCrypt.HashPassword("Admin@123") });
         db.SaveChanges();
     }
