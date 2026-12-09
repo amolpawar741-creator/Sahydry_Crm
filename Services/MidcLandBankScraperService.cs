@@ -1,133 +1,119 @@
-﻿using HtmlAgilityPack;
-using ShaydreCrm.Api.Models;
+﻿using System.Text;
 using System.Text.RegularExpressions;
-using System.Web;
+using HtmlAgilityPack;
+using ShaydreCrm.Api.Models;
 
-namespace ShaydreCrm.Api.Services
+namespace ShaydreCrm.Api.Services;
+
+// Reads one district at a time so only a small part of the site is in memory.
+public class MidcLandBankScraperService
 {
-    public class MidcLandBankScraperService
+    private const string BaseUrl = "https://land.midcindia.org/LandBank/IndexforAllRecords";
+    private readonly HttpClient _http;
+
+    public MidcLandBankScraperService(HttpClient http) => _http = http;
+
+    // Reads only the start of the page (up to the district dropdown), not all of it
+    public async Task<List<(int Id, string Name)>> GetDistrictsAsync()
     {
-        private const string BaseUrl = "https://land.midcindia.org/LandBank/IndexforAllRecords";
-        private readonly HttpClient _httpClient;
+        using var res = await _http.GetAsync(
+            $"{BaseUrl}?DeskID=0&DistrictID=0&PollutionLevel=0&isCETP=False&pageno=0&tab=0",
+            HttpCompletionOption.ResponseHeadersRead);
+        res.EnsureSuccessStatusCode();
 
-        public MidcLandBankScraperService(HttpClient httpClient) => _httpClient = httpClient;
-
-        public async Task<List<MidcPlotRecord>> FetchAndParsePlotsAsync(int pageNo = 0)
+        using var reader = new StreamReader(await res.Content.ReadAsStreamAsync());
+        var sb = new StringBuilder();
+        var buffer = new char[8192];
+        string block = "";
+        int n;
+        while ((n = await reader.ReadAsync(buffer, 0, buffer.Length)) > 0)
         {
-            var results = new List<MidcPlotRecord>();
-            var doc = await LoadAsync(0, pageNo);
-            var areas = ReadAreas(doc);
-            var districts = await GetDistrictsByAreaAsync(doc, areas.Count, pageNo);
+            sb.Append(buffer, 0, n);
+            var text = sb.ToString();
+            int start = text.IndexOf("ddlDist", StringComparison.OrdinalIgnoreCase);
+            if (start < 0) continue;
+            int end = text.IndexOf("</select>", start, StringComparison.OrdinalIgnoreCase);
+            if (end < 0) continue;
+            block = text.Substring(start, end - start);
+            break;
+        }
 
-            // The page repeats each area's plot table, so each area is read only once
-            foreach (var area in areas)
+        var list = new List<(int, string)>();
+        foreach (Match m in Regex.Matches(block, @"<option[^>]*value=[""']?(\d+)[""']?[^>]*>\s*([^<]*)", RegexOptions.IgnoreCase))
+        {
+            int id = int.Parse(m.Groups[1].Value);
+            string name = CleanText(m.Groups[2].Value);
+            if (id > 0 && name.Length > 0) list.Add((id, name));
+        }
+        return list;
+    }
+
+    public async Task<List<MidcPlotRecord>> FetchDistrictPlotsAsync(int districtId, string districtName, int pageNo = 0)
+    {
+        var results = new List<MidcPlotRecord>();
+        string url = $"{BaseUrl}PartialView?pageno={pageNo}&tab=0&DeskID=0&DistrictID={districtId}" +
+            "&IndustrialAreaID=&minsize=&maxsize=&maxprice=&minprice=&isCETP=False&PollutionLevel=0&PropertyTypeCode=";
+
+        var doc = new HtmlDocument();
+        doc.LoadHtml(await _http.GetStringAsync(url));
+
+        var summaryRows = doc.DocumentNode.SelectNodes("//tr[contains(@class,'gradeA')]");
+        if (summaryRows == null) return results;
+
+        var done = new HashSet<string>();
+        foreach (var row in summaryRows)
+        {
+            string id = row.GetAttributeValue("id", "");
+            var cells = row.SelectNodes("td");
+            if (id.Length == 0 || cells == null || cells.Count < 3 || !done.Add(id)) continue;
+
+            string office = CleanText(cells[1].InnerText);
+            string area = CleanText(cells[2].InnerText);
+
+            var table = doc.DocumentNode.SelectSingleNode($"//table[@id='VehiDeta_{id}']");
+            var plotRows = table?.SelectNodes(".//tr[td]");
+            if (plotRows == null) continue;
+
+            foreach (var p in plotRows)
             {
-                var table = doc.DocumentNode.SelectSingleNode($"//table[@id='VehiDeta_{area.Key}']");
-                var rows = table?.SelectNodes(".//tr[td]");
-                if (rows == null) continue;
+                var pc = p.SelectNodes("td");
+                if (pc.Count < 6) continue;
 
-                foreach (var row in rows)
+                var (iaCode, propertyId, gisUrl) = ExtractGisValues(p);
+                var plotNode = pc[0].SelectSingleNode(".//div[@class='pd-id']") ?? pc[0];
+
+                results.Add(new MidcPlotRecord
                 {
-                    var cells = row.SelectNodes("td");
-                    if (cells.Count < 6) continue; // "No Records!!!"
-
-                    var (iaCode, propertyId, gisUrl) = ExtractGisValues(row);
-                    var plotNode = cells[0].SelectSingleNode(".//div[@class='pd-id']") ?? cells[0];
-
-                    results.Add(new MidcPlotRecord
-                    {
-                        RegionalOffice = area.Value.Office,
-                        District = districts.GetValueOrDefault(area.Key, ""),
-                        IndustrialArea = area.Value.Name,
-                        PlotNumber = CleanText(plotNode.InnerText),
-                        IaCode = iaCode.Length > 0 ? iaCode : area.Key,
-                        PropertyId = propertyId,
-                        GisUrl = gisUrl,
-                        LastSyncedAt = DateTime.UtcNow
-                    });
-                }
+                    RegionalOffice = office,
+                    District = districtName,
+                    IndustrialArea = area,
+                    PlotNumber = CleanText(plotNode.InnerText),
+                    IaCode = iaCode.Length > 0 ? iaCode : id,
+                    PropertyId = propertyId,
+                    GisUrl = gisUrl,
+                    LastSyncedAt = DateTime.UtcNow
+                });
             }
-
-            return results;
         }
+        return results;
+    }
 
-        private async Task<HtmlDocument> LoadAsync(int districtId, int pageNo)
-        {
-            // The site's own district filter uses the "PartialView" address
-            string path = districtId == 0 ? BaseUrl : BaseUrl + "PartialView";
-            string url = $"{path}?pageno={pageNo}&tab=0&DeskID=0&DistrictID={districtId}" +
-                "&IndustrialAreaID=&minsize=&maxsize=&maxprice=&minprice=" +
-                "&isCETP=False&PollutionLevel=0&PropertyTypeCode=";
-            var doc = new HtmlDocument();
-            doc.LoadHtml(await _httpClient.GetStringAsync(url));
-            return doc;
-        }
-
-        // Summary rows: the row id is the area id; cells are icon, office, area, ...
-        private static Dictionary<string, (string Office, string Name)> ReadAreas(HtmlDocument doc)
-        {
-            var areas = new Dictionary<string, (string Office, string Name)>();
-            var rows = doc.DocumentNode.SelectNodes("//tr[contains(@class,'gradeA')]");
-            if (rows == null) return areas;
-
-            foreach (var row in rows)
-            {
-                var cells = row.SelectNodes("td");
-                string id = row.GetAttributeValue("id", "");
-                if (cells == null || cells.Count < 3 || id.Length == 0) continue;
-                areas[id] = (CleanText(cells[1].InnerText), CleanText(cells[2].InnerText));
-            }
-            return areas;
-        }
-
-        // District is not in the rows, so request the list once per district
-        private async Task<Dictionary<string, string>> GetDistrictsByAreaAsync(HtmlDocument doc, int totalAreas, int pageNo)
-        {
-            var map = new Dictionary<string, string>();
-            var options = doc.DocumentNode.SelectNodes("//select[@id='ddlDist']//option");
-            if (options == null) return map;
-
-            foreach (var option in options)
-            {
-                if (!int.TryParse(option.GetAttributeValue("value", ""), out int districtId)) continue;
-
-                // Some parser setups leave the text beside the option, not inside it
-                string name = CleanText(option.InnerText.Length > 0 ? option.InnerText : option.NextSibling?.InnerText);
-                var areas = ReadAreas(await LoadAsync(districtId, pageNo));
-
-                Console.WriteLine($"District {districtId} {name}: {areas.Count} of {totalAreas} areas");
-
-                if (areas.Count == totalAreas)
-                {
-                    Console.WriteLine("District filter was ignored; District left empty.");
-                    return new Dictionary<string, string>();
-                }
-
-                foreach (var id in areas.Keys) map[id] = name;
-                await Task.Delay(1000); // go easy on the server
-            }
-            return map;
-        }
-
-        private static (string IaCode, string PropertyId, string GisUrl) ExtractGisValues(HtmlNode row)
-        {
-            string iaCode = "", propertyId = "", gisUrl = "";
-
-            foreach (var attr in row.DescendantsAndSelf().SelectMany(n => n.Attributes))
+    private static (string IaCode, string PropertyId, string GisUrl) ExtractGisValues(HtmlNode row)
+    {
+        string iaCode = "", propertyId = "", gisUrl = "";
+        foreach (var node in row.DescendantsAndSelf())
+            foreach (var attr in node.Attributes)
             {
                 string value = HtmlEntity.DeEntitize(attr.Value);
                 var ia = Regex.Match(value, @"[?&]IACode=([^&'""\s)]+)", RegexOptions.IgnoreCase);
                 var prop = Regex.Match(value, @"[?&]PropertyId=([^&'""\s)]+)", RegexOptions.IgnoreCase);
-
                 if (ia.Success) iaCode = Uri.UnescapeDataString(ia.Groups[1].Value);
                 if (prop.Success) propertyId = Uri.UnescapeDataString(prop.Groups[1].Value);
                 if (ia.Success || prop.Success) gisUrl = value;
             }
-
-            return (iaCode, propertyId, gisUrl);
-        }
-
-        private static string CleanText(string text) =>
-            Regex.Replace(HtmlEntity.DeEntitize(text ?? ""), @"\s+", " ").Trim();
+        return (iaCode, propertyId, gisUrl);
     }
+
+    private static string CleanText(string? text) =>
+        Regex.Replace(HtmlEntity.DeEntitize(text ?? ""), @"\s+", " ").Trim();
 }

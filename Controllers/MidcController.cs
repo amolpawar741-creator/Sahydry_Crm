@@ -56,6 +56,7 @@ namespace ShaydreCrm.Api.Controllers
         [HttpGet("sync/status")]
         public IActionResult GetSyncStatus() => Ok(_status);
 
+        // One district at a time: read it, save it, free the memory, then go on to the next
         private async Task RunSyncAsync(SyncStatus status)
         {
             try
@@ -63,22 +64,24 @@ namespace ShaydreCrm.Api.Controllers
                 using var scope = _scopeFactory.CreateScope();
                 var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
                 var scraper = scope.ServiceProvider.GetRequiredService<MidcLandBankScraperService>();
+                db.ChangeTracker.AutoDetectChangesEnabled = false;
 
-                status.Message = "Loading existing records...";
-                var existing = (await db.MidcPlotRecords.ToListAsync())
-                    .GroupBy(x => Key(x.IndustrialArea, x.PlotNumber))
-                    .ToDictionary(g => g.Key, g => g.First());
+                status.Message = "Reading district list...";
+                var districts = await scraper.GetDistrictsAsync();
+                if (districts.Count == 0) throw new InvalidOperationException("Could not read the district list from the MIDC site.");
 
-                var seen = new HashSet<string>();
-                for (int page = 0; page < 50; page++)
+                foreach (var (districtId, districtName) in districts)
                 {
-                    status.Message = $"Reading page {page + 1}...";
-                    var rows = await scraper.FetchAndParsePlotsAsync(page);
-                    status.PagesRead = page + 1;
+                    status.Message = $"Reading {districtName} ({status.PagesRead + 1} of {districts.Count})...";
+                    var rows = await scraper.FetchDistrictPlotsAsync(districtId, districtName);
 
-                    // the site may send everything on page 0, so stop when a page adds nothing new
+                    var seen = new HashSet<string>();
                     var fresh = rows.Where(r => seen.Add(Key(r.IndustrialArea, r.PlotNumber))).ToList();
-                    if (fresh.Count == 0) break;
+
+                    var areas = fresh.Select(r => r.IndustrialArea).Distinct().ToList();
+                    var existing = (await db.MidcPlotRecords.Where(x => areas.Contains(x.IndustrialArea)).ToListAsync())
+                        .GroupBy(x => Key(x.IndustrialArea, x.PlotNumber))
+                        .ToDictionary(g => g.Key, g => g.First());
 
                     foreach (var item in fresh)
                     {
@@ -89,20 +92,20 @@ namespace ShaydreCrm.Api.Controllers
                             continue;
                         }
 
-                        bool changed = e.IaCode != item.IaCode || e.PropertyId != item.PropertyId
-                                    || e.GisUrl != item.GisUrl || e.RegionalOffice != item.RegionalOffice
-                                    || (!string.IsNullOrEmpty(item.District) && e.District != item.District);
+                        bool changed = e.IaCode != item.IaCode || e.PropertyId != item.PropertyId || e.GisUrl != item.GisUrl
+                                    || e.RegionalOffice != item.RegionalOffice || e.District != item.District;
                         e.IaCode = item.IaCode; e.PropertyId = item.PropertyId; e.GisUrl = item.GisUrl;
-                        e.RegionalOffice = item.RegionalOffice;
-                        if (!string.IsNullOrEmpty(item.District)) e.District = item.District; // keep old district if blank
+                        e.RegionalOffice = item.RegionalOffice; e.District = item.District;
                         e.LastSyncedAt = DateTime.UtcNow;
-                        if (changed) status.Updated++;
+                        if (changed) { status.Updated++; db.Entry(e).State = EntityState.Modified; }
                     }
+
+                    await db.SaveChangesAsync();
+                    db.ChangeTracker.Clear();       // release this district's rows
+                    status.PagesRead++;             // counts districts done
                     await Task.Delay(500);
                 }
 
-                status.Message = "Saving to database...";
-                await db.SaveChangesAsync();
                 status.Message = "Sync complete.";
             }
             catch (Exception ex)
