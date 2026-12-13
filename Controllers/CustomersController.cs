@@ -9,18 +9,43 @@ namespace ShaydreCrm.Api.Controllers;
 [ApiController, Authorize, Route("api/customers")]
 public class CustomersController(AppDbContext db) : ControllerBase
 {
+    // ---- who is calling? ----
+    bool IsAgent => User.IsInRole("Agent");
+    // -1 matches no customer, so a token without the claim fails safe (sees nothing)
+    int MyAgentId => int.TryParse(User.FindFirst("agentId")?.Value, out var id) ? id : -1;
+    bool CanAccess(Customer c) => !IsAgent || c.AgentId == MyAgentId;
+
+    // The form sends only MidcPlotRecordId. Plot number and area are not stored on the customer.
+    // Returns false when the chosen plot record no longer exists.
+    async Task<bool> ApplyPlotRecordAsync(Customer c)
+    {
+        c.MidcPlotRecord = null;
+        c.IndustryArea = null; c.PlotNumber = null;       // old text columns are no longer filled
+        c.MidcLocationId = null; c.MidcLocation = null;
+        if (c.MidcPlotRecordId is not int recordId) return true;
+
+        var rec = await db.MidcPlotRecords.AsNoTracking().FirstOrDefaultAsync(r => r.Id == recordId);
+        if (rec is null) { c.MidcPlotRecordId = null; return false; }
+        if (!string.IsNullOrWhiteSpace(rec.District)) c.District = rec.District;   // district follows the plot
+        return true;
+    }
+
     IQueryable<Customer> Filter(string? search, PipelineStage? stage, int? agentId, string? district)
     {
         var q = db.Customers.AsNoTracking().AsQueryable();
+
+        // an agent only ever sees their own customers; the agentId query param is ignored for them
+        if (IsAgent) { var me = MyAgentId; q = q.Where(c => c.AgentId == me); }
+        else if (agentId.HasValue) q = q.Where(c => c.AgentId == agentId.Value);
+
         if (!string.IsNullOrWhiteSpace(search))
         {
             var s = search.Trim();
             q = q.Where(c => c.CompanyName.Contains(s) || c.ContactPerson.Contains(s) || c.Mobile.Contains(s) ||
                              c.CustomerCode.Contains(s) || (c.Agent != null && c.Agent.Name.Contains(s)));
         }
-        if (stage.HasValue) q = q.Where(c => c.Stage == stage);
-        if (agentId.HasValue) q = q.Where(c => c.AgentId == agentId);
-        if (!string.IsNullOrEmpty(district)) q = q.Where(c => c.District == district);
+        if (stage.HasValue) q = q.Where(c => c.Stage == stage.Value);
+        if (!string.IsNullOrWhiteSpace(district)) q = q.Where(c => c.District == district);
         return q;
     }
 
@@ -28,19 +53,28 @@ public class CustomersController(AppDbContext db) : ControllerBase
     public async Task<PagedResult<CustomerRow>> List(string? search, PipelineStage? stage, int? agentId, string? district,
         int page = 1, int pageSize = 25)
     {
+        page = Math.Max(page, 1);
         pageSize = Math.Clamp(pageSize, 5, 100);
+
         var q = Filter(search, stage, agentId, district);
         var total = await q.CountAsync();
-        var items = await q.OrderByDescending(c => c.Id).Skip((page - 1) * pageSize).Take(pageSize)
+        var items = await q.OrderByDescending(c => c.Id)
+            .Skip((page - 1) * pageSize).Take(pageSize)
             .Select(c => new CustomerRow(c.Id, c.CustomerCode, c.CompanyName, c.ContactPerson, c.Mobile,
-                c.Agent!.Name, c.Stage, c.IsLost, c.NextFollowUpDate, c.LastContactedAt)).ToListAsync();
+                c.AgentId, c.Agent != null ? c.Agent.Name : null,
+                c.Stage, c.IsLost, c.NextFollowUpDate, c.LastContactedAt))
+            .ToListAsync();
         return new(items, total, page, pageSize);
     }
 
     [HttpGet("{id:int}")]
-    public async Task<ActionResult<Customer>> Get(int id) =>
-        await db.Customers.AsNoTracking().Include(c => c.Agent).Include(c => c.Requirements)
-            .FirstOrDefaultAsync(c => c.Id == id) is { } c ? c : NotFound();
+    public async Task<ActionResult<Customer>> Get(int id)
+    {
+        var c = await db.Customers.AsNoTracking().Include(x => x.Agent).Include(x => x.Requirements)
+            .Include(x => x.MidcPlotRecord).FirstOrDefaultAsync(x => x.Id == id);
+        if (c is null || !CanAccess(c)) return NotFound();
+        return c;
+    }
 
     [HttpPost]
     public async Task<ActionResult<Customer>> Create(Customer c)
@@ -48,6 +82,8 @@ public class CustomersController(AppDbContext db) : ControllerBase
         if (await db.Customers.AnyAsync(x => x.Mobile == c.Mobile && x.CompanyName == c.CompanyName))
             return Conflict(new { message = "A customer with this company and mobile already exists." });
         c.Id = 0; c.Agent = null; c.Stage = PipelineStage.NewEnquiry; c.CreatedAt = DateTime.UtcNow;
+        if (IsAgent) c.AgentId = MyAgentId;      // an agent's new customer is always theirs
+        if (!await ApplyPlotRecordAsync(c)) return BadRequest(new { message = "The selected plot was not found. Please choose it again." });
         db.Customers.Add(c);
         db.AuditLogs.Add(new AuditLog { UserName = User.Identity?.Name, Action = "Create", Entity = "Customer", Details = c.CompanyName });
         await db.SaveChangesAsync();
@@ -57,10 +93,14 @@ public class CustomersController(AppDbContext db) : ControllerBase
     [HttpPut("{id:int}")]
     public async Task<IActionResult> Update(int id, Customer c)
     {
-        var e = await db.Customers.FindAsync(id); if (e is null) return NotFound();
+        var e = await db.Customers.FindAsync(id);
+        if (e is null || !CanAccess(e)) return NotFound();
+        if (IsAgent) c.AgentId = e.AgentId;      // agents cannot reassign customers
+        if (!await ApplyPlotRecordAsync(c)) return BadRequest(new { message = "The selected plot was not found. Please choose it again." });
+
         db.Entry(e).CurrentValues.SetValues(new
         {
-            c.CustomerCode,
+            // CustomerCode is computed in the DB, so it is not updated here
             c.CompanyName,
             c.ContactPerson,
             c.Designation,
@@ -70,8 +110,9 @@ public class CustomersController(AppDbContext db) : ControllerBase
             c.Address,
             c.City,
             c.District,
-            c.IndustryArea,
+            c.IndustryArea,                // null: the text columns are no longer filled
             c.PlotNumber,
+            c.MidcPlotRecordId,
             c.State,
             c.IndustryType,
             c.Website,
@@ -89,12 +130,13 @@ public class CustomersController(AppDbContext db) : ControllerBase
     [HttpPatch("{id:int}/stage")]
     public async Task<IActionResult> ChangeStage(int id, StageChange s)
     {
-        var e = await db.Customers.FindAsync(id); if (e is null) return NotFound();
+        var e = await db.Customers.FindAsync(id);
+        if (e is null || !CanAccess(e)) return NotFound();
         e.Stage = s.Stage; e.IsLost = s.IsLost; e.LostReason = s.IsLost ? s.LostReason : null;
         await db.SaveChangesAsync(); return NoContent();
     }
 
-    [HttpPatch("{id:int}/assign/{agentId:int}")]
+    [HttpPatch("{id:int}/assign/{agentId:int}"), Authorize(Roles = "Admin")]   // only admins reassign
     public async Task<IActionResult> Assign(int id, int agentId)
     {
         var e = await db.Customers.FindAsync(id); if (e is null) return NotFound();
@@ -105,13 +147,17 @@ public class CustomersController(AppDbContext db) : ControllerBase
     [HttpPost("{id:int}/requirements")]
     public async Task<IActionResult> AddRequirement(int id, CustomerRequirements r)
     {
-        if (!await db.Customers.AnyAsync(c => c.Id == id)) return NotFound();
+        var cust = await db.Customers.AsNoTracking().FirstOrDefaultAsync(c => c.Id == id);
+        if (cust is null || !CanAccess(cust)) return NotFound();
         r.Id = 0; r.CustomerId = id; db.Requirements.Add(r); await db.SaveChangesAsync(); return Ok(r);
     }
 
     [HttpGet("{id:int}/requirements/{reqId:int}/matches")]
     public async Task<IActionResult> Matches(int id, int reqId)
     {
+        var cust = await db.Customers.AsNoTracking().FirstOrDefaultAsync(c => c.Id == id);
+        if (cust is null || !CanAccess(cust)) return NotFound();
+
         var r = await db.Requirements.FirstOrDefaultAsync(x => x.Id == reqId && x.CustomerId == id);
         if (r is null) return NotFound();
         var min = r.MinAreaSqm ?? r.RequiredAreaSqm * 0.75m;
@@ -143,7 +189,7 @@ public class CustomersController(AppDbContext db) : ControllerBase
     [HttpGet("export")]
     public async Task<FileResult> Export(string? search, PipelineStage? stage, int? agentId, string? district)
     {
-        var rows = await Filter(search, stage, agentId, district).Include(c => c.Agent).OrderBy(c => c.Id).ToListAsync();
+        var rows = await Filter(search, stage, agentId, district).Include(c => c.Agent).Include(c => c.MidcPlotRecord).OrderBy(c => c.Id).ToListAsync();
         using var wb = new XLWorkbook(); var ws = wb.AddWorksheet("Customers");
         string[] h = { "Code", "Company", "Contact", "Mobile", "Email", "District", "Agent", "Stage", "Next follow-up", "MIDC area", "Plot number" };
         for (int i = 0; i < h.Length; i++) ws.Cell(1, i + 1).SetValue(h[i]).Style.Font.Bold = true;
@@ -154,7 +200,7 @@ public class CustomersController(AppDbContext db) : ControllerBase
             ws.Cell(n, 4).SetValue(c.Mobile); ws.Cell(n, 5).SetValue(c.Email ?? ""); ws.Cell(n, 6).SetValue(c.District ?? "");
             ws.Cell(n, 7).SetValue(c.Agent?.Name ?? ""); ws.Cell(n, 8).SetValue(c.Stage.ToString());
             ws.Cell(n, 9).SetValue(c.NextFollowUpDate?.ToString("dd-MMM-yyyy") ?? "");
-            ws.Cell(n, 10).SetValue(c.IndustryArea ?? ""); ws.Cell(n, 11).SetValue(c.PlotNumber ?? "");
+            ws.Cell(n, 10).SetValue(c.MidcPlotRecord?.IndustrialArea ?? ""); ws.Cell(n, 11).SetValue(c.MidcPlotRecord?.PlotNumber ?? "");
         }
         ws.Columns().AdjustToContents();
         var ms = new MemoryStream(); wb.SaveAs(ms); ms.Position = 0;

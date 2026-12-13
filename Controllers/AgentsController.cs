@@ -20,7 +20,7 @@ public class AgentCreateResponse : Agent
 
 // TODO: change to [Authorize(Roles = "Admin")] once TokenService puts the Role claim in the JWT,
 //       so that agents cannot call these endpoints.
-[ApiController, Authorize, Route("api/agents")]
+[ApiController, Authorize(Roles = "Admin"), Route("api/agents")]
 public class AgentsController(AppDbContext db) : ControllerBase
 {
     [HttpGet]
@@ -114,6 +114,7 @@ public class AgentsController(AppDbContext db) : ControllerBase
         }
 
         e.Name = a.Name; e.Mobile = mobile; e.Email = a.Email; e.Address = a.Address; e.Region = a.Region;
+        e.JoinDate = a.JoinDate;                                             // was being dropped
         e.CommissionTerms = a.CommissionTerms; e.IsActive = a.IsActive;     // deactivate instead of delete
         await db.SaveChangesAsync(); return NoContent();
     }

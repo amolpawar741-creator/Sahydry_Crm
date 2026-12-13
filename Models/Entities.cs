@@ -55,8 +55,6 @@ public class Customer
     public string? District { get; set; }
     public string? State { get; set; }
     public string? IndustryType { get; set; }
-    public string? IndustryArea { get; set; }
-    public string? PlotNumber { get; set; }
     [MaxLength(15)] public string? GstNumber { get; set; }
     [MaxLength(10)] public string? PanNumber { get; set; }
     public string? Website { get; set; }
@@ -72,6 +70,15 @@ public class Customer
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public List<CustomerRequirements> Requirements { get; set; } = new();
     public List<FollowUp> FollowUps { get; set; } = new();
+
+    // The plot the customer chose: a row of MidcPlotRecords (district, area and plot number live there)
+    public int? MidcPlotRecordId { get; set; }
+    public MidcPlotRecord? MidcPlotRecord { get; set; }
+
+    // Old columns, no longer filled by the form. Delete them (and their DB columns) once
+    // you have checked that existing customers are linked.
+    public string? IndustryArea { get; set; }
+    public string? PlotNumber { get; set; }
     public int? MidcLocationId { get; set; }
     public MidcLocation? MidcLocation { get; set; }
 }
@@ -88,18 +95,6 @@ public class MidcLocation
     public string? ContactDetails { get; set; }
     [JsonConverter(typeof(FlexibleStringConverter))] public string? Latitude { get; set; }
     [JsonConverter(typeof(FlexibleStringConverter))] public string? Longitude { get; set; }
-
-
-
-    //public int Id { get; set; }
-    //public string State { get; set; } = "Maharashtra";
-    //public string District { get; set; } = string.Empty;
-    //public string Name { get; set; } = string.Empty;
-    //public string? Phase { get; set; }
-    //public string? IndustrialArea { get; set; }
-    //public decimal? Latitude { get; set; }
-    //public decimal? Longitude { get; set; }
-    //public ICollection<Plot> Plots { get; set; } = new List<Plot>();
 }
 
 public class Plot
@@ -117,7 +112,6 @@ public class Plot
     public string? LayoutUrl { get; set; }
     public string? Remarks { get; set; }
     public DateTime LastUpdated { get; set; } = DateTime.UtcNow;
-   
 }
 
 public class CustomerRequirements
@@ -166,8 +160,13 @@ public class Quotations
     public DateTime QuotationDate { get; set; } = DateTime.Today;
     public int CustomerId { get; set; }
     public Customer? Customer { get; set; }
+
+    // Older quotations point to a Plots row; new ones point to the MIDC plot record
     public int? PlotId { get; set; }
     public Plot? Plot { get; set; }
+    public int? MidcPlotRecordId { get; set; }
+    public MidcPlotRecord? MidcPlotRecord { get; set; }
+
     public decimal AreaSqm { get; set; }
     public decimal MidcRate { get; set; }
     public decimal ConsultancyRate { get; set; }
@@ -180,6 +179,7 @@ public class Quotations
     public string? PaymentTerms { get; set; }
     public DateTime? ValidUntil { get; set; }
     public string? Remarks { get; set; }
+    public string? PaymentSchedule { get; set; }         // JSON: [{ "milestone": "...", "percent": 5 }, ...]
     public List<Payment> Payments { get; set; } = new();
 }
 

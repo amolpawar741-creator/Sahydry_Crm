@@ -6,11 +6,20 @@ public record StageChange(PipelineStage Stage, bool IsLost, string? LostReason);
 public record FollowUpCreate(int CustomerId, int? AgentId, DateTime FollowUpDate, FollowUpType Type, string Summary,
     string? CustomerResponse, PipelineStage StageAfter, string? NextAction, DateTime? NextFollowUpDate, string? Remarks);
 public record QuotationCreate(int CustomerId, int? PlotId, decimal AreaSqm, decimal MidcRate, decimal ConsultancyRate,
-    decimal GstPercent, decimal AdvanceAmount, string? PaymentTerms, DateTime? ValidUntil, string? Remarks);
+    decimal GstPercent, decimal AdvanceAmount, string? PaymentTerms, DateTime? ValidUntil, string? Remarks,
+    string? PaymentSchedule = null, int? MidcPlotRecordId = null);
 public record PaymentCreate(DateTime PaymentDate, decimal Amount, string Mode, string? Reference);
 public record PagedResult<T>(IReadOnlyList<T> Items, int Total, int Page, int PageSize);
-public record CustomerRow(int Id, string CustomerCode, string CompanyName, string ContactPerson, string Mobile,
-    string? AgentName, PipelineStage Stage, bool IsLost, DateTime? NextFollowUpDate, DateTime? LastContactedAt);
+//public record CustomerRow(
+//    int Id, string CustomerCode, string CompanyName, string ContactPerson, string Mobile,
+//    int? AgentId, string? AgentName,
+//    PipelineStage Stage, bool IsLost, DateTime? NextFollowUpDate, DateTime? LastContactedAt);
+
+public record CustomerRow(
+    int Id, string CustomerCode, string CompanyName, string ContactPerson, string Mobile,
+    int? AgentId, string? AgentName,
+    PipelineStage Stage, bool IsLost, DateTime? NextFollowUpDate, DateTime? LastContactedAt);
+
 public record AgentPerformanceRow(int AgentId, string AgentCode, string Name, int TotalEnquiries, int ActiveCustomers,
     int CompletedDeals, int Calls, int Meetings, int SiteVisits, decimal Revenue);
 public record DashboardDto(int TotalAgents, int TotalCustomers, int NewThisMonth, int ActiveCustomers, int ActiveRequirements,

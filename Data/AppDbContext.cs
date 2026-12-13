@@ -47,6 +47,12 @@ public class AppDbContext : DbContext
         b.Entity<Agent>().Property(x => x.JoinDate).HasColumnType("date");
         b.Entity<Plot>().Property(x => x.Category).HasMaxLength(20);
 
+        b.Entity<Customer>()
+    .HasOne(c => c.MidcPlotRecord)
+    .WithMany()
+    .HasForeignKey(c => c.MidcPlotRecordId)
+    .OnDelete(DeleteBehavior.SetNull);
+
         b.Entity<LoginNames>().HasIndex(x => x.Username).IsUnique();
         b.Entity<Customer>().HasMany(c => c.Requirements).WithOne().HasForeignKey(r => r.CustomerId);
         b.Entity<Customer>().HasMany(c => c.FollowUps).WithOne(f => f.Customer).HasForeignKey(f => f.CustomerId);

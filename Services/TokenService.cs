@@ -11,9 +11,20 @@ public class TokenService(IConfiguration cfg)
     {
         var expires = DateTime.UtcNow.AddMinutes(cfg.GetValue("Jwt:ExpiryMinutes", 30));
         var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(cfg["Jwt:Key"]!));
-        var token = new JwtSecurityToken(cfg["Jwt:Issuer"], cfg["Jwt:Audience"],
-            new[] { new Claim(ClaimTypes.NameIdentifier, u.Id.ToString()), new Claim(ClaimTypes.Name, u.Username),
-                    new Claim(ClaimTypes.Role, u.Role) },
+
+        // normalise casing so User.IsInRole("Agent") always matches
+        var role = string.Equals(u.Role, "Agent", StringComparison.OrdinalIgnoreCase) ? "Agent" : u.Role;
+
+        var claims = new List<Claim>
+        {
+            new(ClaimTypes.NameIdentifier, u.Id.ToString()),
+            new(ClaimTypes.Name, u.Username),
+            new(ClaimTypes.Role, role),
+        };
+        if (u.AgentId.HasValue)
+            claims.Add(new Claim("agentId", u.AgentId.Value.ToString()));   // used to scope an agent's data
+
+        var token = new JwtSecurityToken(cfg["Jwt:Issuer"], cfg["Jwt:Audience"], claims,
             expires: expires, signingCredentials: new SigningCredentials(key, SecurityAlgorithms.HmacSha256));
         return new LoginResponse(new JwtSecurityTokenHandler().WriteToken(token), u.FullName, expires);
     }
