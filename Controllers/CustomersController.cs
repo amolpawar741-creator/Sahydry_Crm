@@ -42,7 +42,8 @@ public class CustomersController(AppDbContext db) : ControllerBase
         {
             var s = search.Trim();
             q = q.Where(c => c.CompanyName.Contains(s) || c.ContactPerson.Contains(s) || c.Mobile.Contains(s) ||
-                             c.CustomerCode.Contains(s) || (c.Agent != null && c.Agent.Name.Contains(s)));
+                             c.CustomerCode.Contains(s) || (c.Address != null && c.Address.Contains(s)) ||
+                             (c.Agent != null && c.Agent.Name.Contains(s)));
         }
         if (stage.HasValue) q = q.Where(c => c.Stage == stage.Value);
         if (!string.IsNullOrWhiteSpace(district)) q = q.Where(c => c.District == district);
@@ -205,16 +206,16 @@ public class CustomersController(AppDbContext db) : ControllerBase
     {
         var rows = await Filter(search, stage, agentId, district).Include(c => c.Agent).Include(c => c.MidcPlotRecord).OrderBy(c => c.Id).ToListAsync();
         using var wb = new XLWorkbook(); var ws = wb.AddWorksheet("Customers");
-        string[] h = { "Code", "Company", "Contact", "Mobile", "Email", "District", "Agent", "Stage", "Next follow-up", "MIDC area", "Plot number" };
+        string[] h = { "Code", "Company", "Contact", "Mobile", "Email", "Address", "District", "Agent", "Stage", "Next follow-up", "MIDC area", "Plot number" };
         for (int i = 0; i < h.Length; i++) ws.Cell(1, i + 1).SetValue(h[i]).Style.Font.Bold = true;
         for (int r = 0; r < rows.Count; r++)
         {
             var c = rows[r]; int n = r + 2;
             ws.Cell(n, 1).SetValue(c.CustomerCode); ws.Cell(n, 2).SetValue(c.CompanyName); ws.Cell(n, 3).SetValue(c.ContactPerson);
-            ws.Cell(n, 4).SetValue(c.Mobile); ws.Cell(n, 5).SetValue(c.Email ?? ""); ws.Cell(n, 6).SetValue(c.District ?? "");
-            ws.Cell(n, 7).SetValue(c.Agent?.Name ?? ""); ws.Cell(n, 8).SetValue(c.Stage.ToString());
-            ws.Cell(n, 9).SetValue(c.NextFollowUpDate?.ToString("dd-MMM-yyyy") ?? "");
-            ws.Cell(n, 10).SetValue(c.MidcPlotRecord?.IndustrialArea ?? ""); ws.Cell(n, 11).SetValue(c.MidcPlotRecord?.PlotNumber ?? "");
+            ws.Cell(n, 4).SetValue(c.Mobile); ws.Cell(n, 5).SetValue(c.Email ?? ""); ws.Cell(n, 6).SetValue(c.Address ?? "");
+            ws.Cell(n, 7).SetValue(c.District ?? ""); ws.Cell(n, 8).SetValue(c.Agent?.Name ?? "");
+            ws.Cell(n, 9).SetValue(c.Stage.ToString()); ws.Cell(n, 10).SetValue(c.NextFollowUpDate?.ToString("dd-MMM-yyyy") ?? "");
+            ws.Cell(n, 11).SetValue(c.MidcPlotRecord?.IndustrialArea ?? ""); ws.Cell(n, 12).SetValue(c.MidcPlotRecord?.PlotNumber ?? "");
         }
         ws.Columns().AdjustToContents();
         var ms = new MemoryStream(); wb.SaveAs(ms); ms.Position = 0;
