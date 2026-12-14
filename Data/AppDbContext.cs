@@ -20,7 +20,7 @@ public class AppDbContext : DbContext
     public DbSet<Districts> districts => Set<Districts>();
     public DbSet<IndustryArea> IndustryAreas => Set<IndustryArea>();
     public DbSet<MouLink> MouLinks => Set<MouLink>();
-    public DbSet<MidcPlotRecord> MidcPlotRecords { get; set; }
+    public DbSet<MidcPlotRecords> MidcPlotRecords { get; set; }
 
 
     protected override void ConfigureConventions(ModelConfigurationBuilder c) =>

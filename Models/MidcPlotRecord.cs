@@ -2,7 +2,7 @@
 
 namespace ShaydreCrm.Api.Models
 {
-    public class MidcPlotRecord
+    public class MidcPlotRecords
     {
         [Key]
         public int Id { get; set; }
@@ -31,5 +31,7 @@ namespace ShaydreCrm.Api.Models
         public DateTime LastSyncedAt { get; set; } = DateTime.UtcNow;
         public double? AreaSqm { get; set; }
         public double? RatePerSqm { get; set; }
+
+        
     }
 }

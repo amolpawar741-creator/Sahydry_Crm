@@ -48,9 +48,9 @@ public class MidcLandBankScraperService
         return list;
     }
 
-    public async Task<List<MidcPlotRecord>> FetchDistrictPlotsAsync(int districtId, string districtName, int pageNo = 0)
+    public async Task<List<MidcPlotRecords>> FetchDistrictPlotsAsync(int districtId, string districtName, int pageNo = 0)
     {
-        var results = new List<MidcPlotRecord>();
+        var results = new List<MidcPlotRecords>();
         string url = $"{BaseUrl}PartialView?pageno={pageNo}&tab=0&DeskID=0&DistrictID={districtId}" +
             "&IndustrialAreaID=&minsize=&maxsize=&maxprice=&minprice=&isCETP=False&PollutionLevel=0&PropertyTypeCode=";
 
@@ -82,7 +82,7 @@ public class MidcLandBankScraperService
                 var (iaCode, propertyId, gisUrl) = ExtractGisValues(p);
                 var plotNode = pc[0].SelectSingleNode(".//div[@class='pd-id']") ?? pc[0];
 
-                results.Add(new MidcPlotRecord
+                results.Add(new MidcPlotRecords
                 {
                     RegionalOffice = office,
                     District = districtName,

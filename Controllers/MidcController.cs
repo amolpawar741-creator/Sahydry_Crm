@@ -161,7 +161,7 @@ namespace ShaydreCrm.Api.Controllers
                         }
 
                         added.Add(key);
-                        db.MidcPlotRecords.Add(new MidcPlotRecord
+                        db.MidcPlotRecords.Add(new MidcPlotRecords
                         {
                             RegionalOffice = office,
                             District = district,

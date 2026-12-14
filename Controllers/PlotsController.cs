@@ -234,7 +234,7 @@ public class PlotsController(AppDbContext db, ILogger<PlotsController> log) : Co
         if (!string.IsNullOrWhiteSpace(l.Phase) &&
             !await db.MidcPlotRecords.AnyAsync(r => r.IndustrialArea == l.IndustrialArea && r.PlotNumber == l.Phase))
         {
-            db.MidcPlotRecords.Add(new MidcPlotRecord
+            db.MidcPlotRecords.Add(new MidcPlotRecords
             {
                 RegionalOffice = l.RegionalOffice ?? "",
                 District = l.District ?? "",

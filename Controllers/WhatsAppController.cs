@@ -152,7 +152,7 @@ namespace ShaydreCrm.Api.Controllers
             if (quotation == null)
                 return BadRequest(new { message = "No quotation / plot details saved for this customer yet. Please fill plot details first." });
 
-            if (quotation.Plot == null)
+            if (quotation.MidcPlotRecordId == null)
                 return BadRequest(new { message = "The quotation has no plot selected. Please select a plot first." });
 
             byte[] pdfBytes;

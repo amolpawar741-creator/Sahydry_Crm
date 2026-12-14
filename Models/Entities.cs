@@ -73,7 +73,7 @@ public class Customer
 
     // The plot the customer chose: a row of MidcPlotRecords (district, area and plot number live there)
     public int? MidcPlotRecordId { get; set; }
-    public MidcPlotRecord? MidcPlotRecord { get; set; }
+    public MidcPlotRecords? MidcPlotRecord { get; set; }
 
     // Old columns, no longer filled by the form. Delete them (and their DB columns) once
     // you have checked that existing customers are linked.
@@ -81,6 +81,12 @@ public class Customer
     public string? PlotNumber { get; set; }
     public int? MidcLocationId { get; set; }
     public MidcLocation? MidcLocation { get; set; }
+    public decimal AreaSqm { get; set; }
+    public decimal MidcRate { get; set; }
+    public decimal ConsultancyRate { get; set; }
+    public decimal PlotValue { get; set; }
+    public decimal ConsultancyFee { get; set; }
+    public string? PaymentSchedule { get; set; }
 }
 
 public class MidcLocation
@@ -168,7 +174,7 @@ public class Quotations
     public int? PlotId { get; set; }
     public Plot? Plot { get; set; }
     public int? MidcPlotRecordId { get; set; }
-    public MidcPlotRecord? MidcPlotRecord { get; set; }
+    public MidcPlotRecords? MidcPlotRecord { get; set; }
 
     public decimal AreaSqm { get; set; }
     public decimal MidcRate { get; set; }

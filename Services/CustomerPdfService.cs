@@ -1,5 +1,6 @@
 ﻿using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using QuestPDF.Fluent;
 using QuestPDF.Helpers;
 using QuestPDF.Infrastructure;
@@ -9,9 +10,8 @@ namespace ShaydreCrm.Api.Services
 {
     public class CustomerPdfService
     {
-     
         // =====================================================
-        //  FIXED VALUES - change here when plot / rates change
+        //  FIXED VALUES - change here when company details change
         // =====================================================
         const string Rs = "Rs. ";   // use "₹" only if your server font supports it
         const string FirstPartyName = "SAHYADRI WORKFORCE PRIVATE LIMITED";
@@ -19,14 +19,6 @@ namespace ShaydreCrm.Api.Services
         const string FirstPartySignatory = "Mr. Anees S. Malwankar";
         const string FirstPartyDesignation = "DIRECTOR";
         const string ExecutionPlace = "Chakan-Talegaon Road, Khalumbre, Pune, Maharashtra";
-
-        const string IndustrialArea = "Talegaon Phase II MIDC";
-        const string PlotNo = "F- Series";
-        const string Process = "Direct Allotment";
-        const decimal AreaSqm = 26250m;
-        const decimal MidcRate = 6303m;
-        const decimal FeeRate = 4697m;
-
 
         // Values pulled from the DB for this customer
         private sealed record PlotInfo(
@@ -37,54 +29,76 @@ namespace ShaydreCrm.Api.Services
             decimal MidcRate,
             decimal FeeRate);
 
-        private static PlotInfo ToPlotInfo(Quotations q, string process)
+        private static PlotInfo ToPlotInfo(Customer c, Quotations q, string process)
         {
-            var loc = q.Plot?.Location;
+            var loc = q.Plot?.Location;   // old quotations only
 
-            var area = !string.IsNullOrWhiteSpace(loc?.IndustrialArea)
-                ? loc!.IndustrialArea!
-                : string.Join(" ", new[] { loc?.Name, loc?.Phase }.Where(x => !string.IsNullOrWhiteSpace(x)));
+            // the quotation's MidcPlotRecords row, else the one on the customer, else the old Plots row
+            var area = FirstOf(
+                q.MidcPlotRecord?.IndustrialArea,
+                c.MidcPlotRecord?.IndustrialArea,
+                loc?.IndustrialArea,
+                string.Join(" ", new[] { loc?.Name, loc?.Phase }.Where(x => !string.IsNullOrWhiteSpace(x))));
 
-            var plotNo = string.Join(" ", new[] { q.Plot?.PlotNumber, q.Plot?.PlotSeries }
-                .Where(x => !string.IsNullOrWhiteSpace(x)));
+            var plotNo = FirstOf(
+                q.MidcPlotRecord?.PlotNumber,
+                c.MidcPlotRecord?.PlotNumber,
+                string.Join(" ", new[] { q.Plot?.PlotNumber, q.Plot?.PlotSeries }
+                    .Where(x => !string.IsNullOrWhiteSpace(x))));
 
             return new PlotInfo(
-                Or(area, "____________________"),
-                Or(plotNo, "____________________"),
+                area,
+                plotNo,
                 process,
                 q.AreaSqm > 0 ? q.AreaSqm : q.Plot?.AreaSqm ?? 0m,
                 q.MidcRate > 0 ? q.MidcRate : q.Plot?.RatePerSqm ?? 0m,
                 q.ConsultancyRate);
         }
 
+        // first value that is not empty, else a blank line to fill by hand
+        static string FirstOf(params string?[] values) =>
+            Or(values.FirstOrDefault(v => !string.IsNullOrWhiteSpace(v)), "____________________");
 
-        static readonly (string Stage, string Milestone, int Pct)[] Milestones =
+        // default stages, used when the quotation has no saved schedule
+        static readonly (string Milestone, int Pct)[] Milestones =
         {
-            ("1", "MOU Signing / Work Commencement", 5),
-            ("2", "Application / Documentation / Processing Stage", 5),
-            ("3", "LAC / Offer Stage", 50),
-            ("4", "Allotment / Compliance Stage", 25),
-            ("5", "Final Coordination / Possession Support", 15),
+            ("MOU Signing / Work Commencement", 5),
+            ("Application / Documentation / Processing Stage", 5),
+            ("LAC / Offer Stage", 50),
+            ("Allotment / Compliance Stage", 25),
+            ("Final Coordination / Possession Support", 15),
         };
+
+        private sealed record ScheduleRow(string Milestone, decimal Percent);
+
+        // the schedule typed on the quotation screen
+        private static List<ScheduleRow> ScheduleOf(Quotations q)
+        {
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(q.PaymentSchedule))
+                {
+                    var rows = JsonSerializer.Deserialize<List<ScheduleRow>>(
+                        q.PaymentSchedule, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+                    if (rows is { Count: > 0 }) return rows;
+                }
+            }
+            catch (JsonException) { /* bad saved data: use the default stages */ }
+
+            return Milestones.Select(m => new ScheduleRow(m.Milestone, m.Pct)).ToList();
+        }
 
         public byte[] Build(Customer c, Quotations q, string process = "Direct Allotment")
         {
-          
-
             QuestPDF.Settings.License = LicenseType.Community;
             QuestPDF.Settings.ThrowOnMissingTextGlyphs = false;
 
-            var plot = ToPlotInfo(q, process);
-            var AreaSqm = plot.AreaSqm;
-            var MidcRate = plot.MidcRate;
-            var FeeRate = plot.FeeRate;
-            var IndustrialArea = plot.IndustrialArea;
-            var PlotNo = plot.PlotNo;
-            var Process = plot.Process;
+            var (IndustrialArea, PlotNo, Process, AreaSqm, MidcRate, FeeRate) = ToPlotInfo(c, q, process);
 
             var midcValue = AreaSqm * MidcRate;
             var totalFee = AreaSqm * FeeRate;
-
+            var schedule = ScheduleOf(q);
+            var totalPct = schedule.Sum(r => r.Percent);
 
             var clientName = Or(c.CompanyName, "____________________");
             var clientAddress = string.Join(", ",
@@ -213,11 +227,12 @@ namespace ShaydreCrm.Api.Services
                             x.ConstantColumn(40); x.RelativeColumn(3); x.ConstantColumn(40); x.RelativeColumn(2);
                         });
                         Row4(t, "Stage", "Milestone", "%", "Amount", head: true);
-                        foreach (var m in Milestones)
-                            Row4(t, m.Stage, m.Milestone, $"{m.Pct}%", Inr(totalFee * m.Pct / 100m));
-                        Row4(t, "", "TOTAL", "100%", Inr(totalFee), bold: true);
+                        for (var i = 0; i < schedule.Count; i++)
+                            Row4(t, $"{i + 1}", schedule[i].Milestone, $"{schedule[i].Percent:0.##}%",
+                                Inr(totalFee * schedule[i].Percent / 100m));
+                        Row4(t, "", "TOTAL", $"{totalPct:0.##}%", Inr(totalFee * totalPct / 100m), bold: true);
                     });
-                    col.Item().Text("The above schedule totals 100%.");
+                    col.Item().Text($"The above schedule totals {totalPct:0.##}%.");
 
                     // ---------- 7A ----------
                     Heading(col, "7A. SECURITY / PDC CHEQUE");

@@ -124,6 +124,36 @@ public class QuotationsController(AppDbContext db) : ControllerBase
             .ToListAsync());
     }
 
+    // Everything the customer screen saved, so the quotation form can prefill from it
+    [HttpGet("customer-defaults/{customerId:int}")]
+    public async Task<IActionResult> CustomerDefaults(int customerId)
+    {
+        var isAgent = User.IsInRole("Agent");
+        var agentId = int.TryParse(User.FindFirst("agentId")?.Value, out var a) ? a : -1;
+
+        var c = await db.Customers.AsNoTracking().Include(x => x.MidcPlotRecord)
+            .FirstOrDefaultAsync(x => x.Id == customerId && (!isAgent || x.AgentId == agentId));
+        if (c is null) return NotFound();
+
+        var rec = c.MidcPlotRecord;
+        return Ok(new
+        {
+            c.Id,
+            c.CompanyName,
+            c.ContactPerson,
+            c.Mobile,
+            c.Email,
+            c.Address,
+            c.District,
+            // values typed on the customer screen win; the plot record is only a fallback
+            AreaSqm = c.AreaSqm > 0 ? c.AreaSqm : (decimal)(rec?.AreaSqm ?? 0),
+            MidcRate = c.MidcRate > 0 ? c.MidcRate : (decimal)(rec?.RatePerSqm ?? 0),
+            c.ConsultancyRate,
+            c.PaymentSchedule,
+            Plot = rec == null ? null : new { rec.Id, Location = rec.IndustrialArea, rec.PlotNumber, rec.AreaSqm, rec.RatePerSqm }
+        });
+    }
+
     // ---------- PDF: follows the "Commercial Offer / Quotation" format ----------
     static readonly CultureInfo In = new("en-IN");
     static string Inr(decimal v) => "₹" + v.ToString("#,##0.##", In) + "/-";
