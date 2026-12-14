@@ -149,7 +149,21 @@ public class CustomersController(AppDbContext db) : ControllerBase
     {
         var cust = await db.Customers.AsNoTracking().FirstOrDefaultAsync(c => c.Id == id);
         if (cust is null || !CanAccess(cust)) return NotFound();
-        r.Id = 0; r.CustomerId = id; db.Requirements.Add(r); await db.SaveChangesAsync(); return Ok(r);
+
+        r.Id = 0; r.CustomerId = id;
+        if (r.MidcPlotRecordId is int rid)
+        {
+            var rec = await db.MidcPlotRecords.AsNoTracking().FirstOrDefaultAsync(x => x.Id == rid);
+            if (rec is null) return BadRequest(new { message = "The selected plot was not found." });
+            r.RequiredIndustrialArea = rec.IndustrialArea;
+            r.RequiredPlotNumber = rec.PlotNumber;
+            if (string.IsNullOrWhiteSpace(r.RequiredDistrict) && !string.IsNullOrWhiteSpace(rec.District))
+                r.RequiredDistrict = rec.District;
+        }
+        if (r.Budget.HasValue && r.Budget.Value <= 0) r.Budget = null;
+        if (string.IsNullOrWhiteSpace(r.RequiredDistrict)) r.RequiredDistrict = null;
+
+        db.Requirements.Add(r); await db.SaveChangesAsync(); return Ok(r);
     }
 
     [HttpGet("{id:int}/requirements/{reqId:int}/matches")]

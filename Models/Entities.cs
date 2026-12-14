@@ -132,6 +132,9 @@ public class CustomerRequirements
     public string? Timeline { get; set; }
     public string? SpecialNotes { get; set; }
     public bool IsActive { get; set; } = true;
+    public string? RequiredIndustrialArea { get; set; }
+    public string? RequiredPlotNumber { get; set; }
+    public int? MidcPlotRecordId { get; set; }
 }
 
 public class FollowUp

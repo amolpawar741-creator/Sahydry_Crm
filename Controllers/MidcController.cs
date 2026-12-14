@@ -102,20 +102,27 @@ namespace ShaydreCrm.Api.Controllers
                 }).ToList();
                 int skipped = plots.Count - todo.Count;
                 var groups = todo.GroupBy(p => p.IaCode).ToList();
+                // only look for rows without an area code when such rows exist (keeps the per-area query on the index)
+                bool hasBlankCode = await db.MidcPlotRecords.AnyAsync(x => x.IaCode == null || x.IaCode == "");
 
                 foreach (var g in groups)
                 {
                     string code = g.Key.ToString();
                     status.Message = $"Saving {g.First().IaName} ({status.PagesRead + 1} of {groups.Count})...";
                     areaInfo.TryGetValue(g.Key, out var info);
+                    string guessArea = info?.IaName is { Length: > 0 } nm ? nm : g.First().IaName;
 
-                    var existing = await db.MidcPlotRecords.Where(x => x.IaCode == code).ToListAsync();
+                    // rows of this area: matched by area code, or (when a land-bank row has no code) by area name,
+                    // so the GIS link lands on the row that is already there instead of a duplicate
+                    var existing = await (hasBlankCode
+                        ? db.MidcPlotRecords.Where(x => x.IaCode == code || ((x.IaCode == null || x.IaCode == "") && x.IndustrialArea == guessArea))
+                        : db.MidcPlotRecords.Where(x => x.IaCode == code)).ToListAsync();
                     var byPlot = existing.GroupBy(x => (x.PlotNumber ?? "").Trim().ToLowerInvariant())
                         .ToDictionary(k => k.Key, k => k.First());
 
                     // keep the land bank's spelling when we already have it
                     var known = existing.FirstOrDefault();
-                    string area = known?.IndustrialArea ?? (info?.IaName is { Length: > 0 } n ? n : g.First().IaName);
+                    string area = known?.IndustrialArea ?? guessArea;
                     string district = !string.IsNullOrEmpty(known?.District) ? known!.District
                         : !string.IsNullOrEmpty(info?.District) ? info!.District : g.First().District;
                     string office = existing.Select(x => x.RegionalOffice).FirstOrDefault(o => !string.IsNullOrEmpty(o)) ?? info?.Office ?? "";
@@ -131,9 +138,15 @@ namespace ShaydreCrm.Api.Controllers
                         if (byPlot.TryGetValue(key, out var e))
                         {
                             bool changed = false;
+                            if (string.IsNullOrEmpty(e.IaCode)) { e.IaCode = code; changed = true; }
                             if (string.IsNullOrEmpty(e.PropertyId) && !string.IsNullOrEmpty(p.PropertyId))
                             {
                                 e.PropertyId = p.PropertyId; e.GisUrl = gisUrl; changed = true;
+                            }
+                            else if (string.IsNullOrEmpty(e.GisUrl) && !string.IsNullOrEmpty(e.PropertyId))
+                            {
+                                e.GisUrl = $"https://gis.midcindia.org/MIDCGISPortal/?IACode={code}&PropertyId={Uri.EscapeDataString(e.PropertyId)}";
+                                changed = true;
                             }
                             if (e.AreaSqm == null && p.Area > 0) { e.AreaSqm = p.Area; changed = true; }
                             if (e.RatePerSqm == null && p.Rate > 0) { e.RatePerSqm = p.Rate; changed = true; }
@@ -171,17 +184,23 @@ namespace ShaydreCrm.Api.Controllers
 
                 // fill blank regional office / district on saved rows (does nothing when none are blank)
                 status.Message = "Filling regional offices...";
+                // these updates scan the whole table once per area and lock rows, which made the other screens hang,
+                // so they only run when some row is actually blank
+                bool blankOffice = await db.MidcPlotRecords.AnyAsync(x => x.RegionalOffice == null || x.RegionalOffice == "");
+                bool blankDistrict = await db.MidcPlotRecords.AnyAsync(x => x.District == null || x.District == "");
                 foreach (var a in areaInfo.Values)
                 {
+                    if (!blankOffice && !blankDistrict) break;
                     string code = a.IaCode.ToString();
-                    if (a.Office.Length > 0)
+                    if (blankOffice && a.Office.Length > 0)
                         await db.MidcPlotRecords.Where(x => x.IaCode == code && (x.RegionalOffice == null || x.RegionalOffice == ""))
                             .ExecuteUpdateAsync(s => s.SetProperty(x => x.RegionalOffice, a.Office));
-                    if (a.District.Length > 0)
+                    if (blankDistrict && a.District.Length > 0)
                         await db.MidcPlotRecords.Where(x => x.IaCode == code && (x.District == null || x.District == ""))
                             .ExecuteUpdateAsync(s => s.SetProperty(x => x.District, a.District));
                 }
 
+                PlotsController.ClearCache();
                 status.Message = $"GIS sync complete: {plots.Count} vacant plots read, {skipped} already up to date, {status.Inserted} added, {status.Updated} updated.";
             }
             catch (Exception ex)
@@ -236,10 +255,20 @@ namespace ShaydreCrm.Api.Controllers
                             continue;
                         }
 
-                        bool changed = e.IaCode != item.IaCode || e.PropertyId != item.PropertyId || e.GisUrl != item.GisUrl
-                                    || e.RegionalOffice != item.RegionalOffice || e.District != item.District;
-                        e.IaCode = item.IaCode; e.PropertyId = item.PropertyId; e.GisUrl = item.GisUrl;
-                        e.RegionalOffice = item.RegionalOffice; e.District = item.District;
+                        // The land bank does not carry GIS details, so an empty value from it must NEVER
+                        // overwrite a GIS link / property id / area code that the GIS sync already saved.
+                        bool changed =
+                               (!string.IsNullOrEmpty(item.IaCode) && e.IaCode != item.IaCode)
+                            || (!string.IsNullOrEmpty(item.PropertyId) && e.PropertyId != item.PropertyId)
+                            || (!string.IsNullOrEmpty(item.GisUrl) && e.GisUrl != item.GisUrl)
+                            || (!string.IsNullOrEmpty(item.RegionalOffice) && e.RegionalOffice != item.RegionalOffice)
+                            || (!string.IsNullOrEmpty(item.District) && e.District != item.District);
+
+                        if (!string.IsNullOrEmpty(item.IaCode)) e.IaCode = item.IaCode;
+                        if (!string.IsNullOrEmpty(item.PropertyId)) e.PropertyId = item.PropertyId;
+                        if (!string.IsNullOrEmpty(item.GisUrl)) e.GisUrl = item.GisUrl;
+                        if (!string.IsNullOrEmpty(item.RegionalOffice)) e.RegionalOffice = item.RegionalOffice;
+                        if (!string.IsNullOrEmpty(item.District)) e.District = item.District;
                         e.LastSyncedAt = DateTime.UtcNow;
                         if (changed) { status.Updated++; db.Entry(e).State = EntityState.Modified; }
                     }
@@ -250,6 +279,7 @@ namespace ShaydreCrm.Api.Controllers
                     await Task.Delay(500);
                 }
 
+                PlotsController.ClearCache();
                 status.Message = "Sync complete.";
             }
             catch (Exception ex)
