@@ -161,12 +161,17 @@ public class CustomersController(AppDbContext db) : ControllerBase
             r.RequiredPlotNumber = rec.PlotNumber;
             if (string.IsNullOrWhiteSpace(r.RequiredDistrict) && !string.IsNullOrWhiteSpace(rec.District))
                 r.RequiredDistrict = rec.District;
+
+            // Sync Area from MidcPlotRecord (replace rec.AreaSqm with your exact property name on MidcPlotRecord)
+            if (r.RequiredAreaSqm <= 0 && rec.AreaSqm.HasValue)
+                r.RequiredAreaSqm = (decimal)rec.AreaSqm.Value;
         }
         if (r.Budget.HasValue && r.Budget.Value <= 0) r.Budget = null;
         if (string.IsNullOrWhiteSpace(r.RequiredDistrict)) r.RequiredDistrict = null;
 
         db.Requirements.Add(r); await db.SaveChangesAsync(); return Ok(r);
     }
+
 
     [HttpGet("{id:int}/requirements/{reqId:int}/matches")]
     public async Task<IActionResult> Matches(int id, int reqId)
