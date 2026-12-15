@@ -50,6 +50,7 @@ public class CustomersController(AppDbContext db) : ControllerBase
         return q;
     }
 
+
     [HttpGet]
     public async Task<PagedResult<CustomerRow>> List(string? search, PipelineStage? stage, int? agentId, string? district,
         int page = 1, int pageSize = 25)
@@ -221,4 +222,5 @@ public class CustomersController(AppDbContext db) : ControllerBase
         var ms = new MemoryStream(); wb.SaveAs(ms); ms.Position = 0;
         return File(ms, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", $"customers-{DateTime.Now:yyyyMMdd}.xlsx");
     }
+
 }
