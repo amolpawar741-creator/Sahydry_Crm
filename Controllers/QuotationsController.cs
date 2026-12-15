@@ -357,7 +357,7 @@ public class QuotationsController(AppDbContext db) : ControllerBase
         string company = Pick(q.Customer?.CompanyName, q.Customer?.ContactPerson);
         string location = Pick(rec?.IndustrialArea, rec?.District);
         string plotNo = Pick(rec?.PlotNumber);
-        string area = q.AreaSqm.ToString("#,##0.##", In);
+        string area = q.AreaSqm.ToString("#,##0.##", In); 
         string address = Fill(q.Customer?.Address);
         string existing = Fill(existingAddress);
         string emp = employees is > 0 ? employees.ToString()! : line;
