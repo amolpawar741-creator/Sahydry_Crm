@@ -3,7 +3,9 @@ using System.Text;
 using System.Text.Json;
 using QuestPDF.Fluent;
 using QuestPDF.Helpers;
+using Microsoft.EntityFrameworkCore;
 using QuestPDF.Infrastructure;
+using ShaydreCrm.Api.Data;
 using ShaydreCrm.Api.Models;
 
 namespace ShaydreCrm.Api.Services
@@ -29,30 +31,76 @@ namespace ShaydreCrm.Api.Services
             decimal MidcRate,
             decimal FeeRate);
 
+        private static string JoinParts(params string?[] parts) =>
+            string.Join(" ", parts.Where(x => !string.IsNullOrWhiteSpace(x)));
+
         private static PlotInfo ToPlotInfo(Customer c, Quotations q, string process)
         {
-            var loc = q.Plot?.Location;   // old quotations only
+            var loc = q.Plot?.Location;      // old quotations (Plots table)
+            var old = c.MidcLocation;        // old customers (MidcLocations table)
 
-            // the quotation's MidcPlotRecords row, else the one on the customer, else the old Plots row
+            // 1 the quotation's MidcPlotRecords row, 2 the customer's row, 3 old Plots row,
+            // 4 the old text columns on the customer, 5 the old MidcLocations row
             var area = FirstOf(
                 q.MidcPlotRecord?.IndustrialArea,
                 c.MidcPlotRecord?.IndustrialArea,
                 loc?.IndustrialArea,
-                string.Join(" ", new[] { loc?.Name, loc?.Phase }.Where(x => !string.IsNullOrWhiteSpace(x))));
+                JoinParts(loc?.Name, loc?.Phase),
+                c.IndustryArea,
+                old?.IndustrialArea,
+                old?.Name);
 
             var plotNo = FirstOf(
                 q.MidcPlotRecord?.PlotNumber,
                 c.MidcPlotRecord?.PlotNumber,
-                string.Join(" ", new[] { q.Plot?.PlotNumber, q.Plot?.PlotSeries }
-                    .Where(x => !string.IsNullOrWhiteSpace(x))));
+                JoinParts(q.Plot?.PlotNumber, q.Plot?.PlotSeries),
+                c.PlotNumber,
+                old?.Phase);
 
             return new PlotInfo(
                 area,
                 plotNo,
                 process,
-                q.AreaSqm > 0 ? q.AreaSqm : q.Plot?.AreaSqm ?? 0m,
-                q.MidcRate > 0 ? q.MidcRate : q.Plot?.RatePerSqm ?? 0m,
-                q.ConsultancyRate);
+                q.AreaSqm > 0 ? q.AreaSqm : c.AreaSqm > 0 ? c.AreaSqm : q.Plot?.AreaSqm ?? 0m,
+                q.MidcRate > 0 ? q.MidcRate : c.MidcRate > 0 ? c.MidcRate : q.Plot?.RatePerSqm ?? 0m,
+                q.ConsultancyRate > 0 ? q.ConsultancyRate : c.ConsultancyRate);
+        }
+
+        /// <summary>
+        /// Loads everything the MOU needs (plot record, old plot / location rows) and builds the PDF.
+        /// Use this from the controller instead of Build(): the navigation properties are always loaded,
+        /// so the plot never comes out blank because of a missing Include().
+        /// Without a quotation, the MOU is built from the figures saved on the customer screen.
+        /// </summary>
+        public async Task<byte[]> BuildAsync(AppDbContext db, int customerId, int? quotationId = null,
+            string process = "Direct Allotment")
+        {
+            var c = await db.Customers.AsNoTracking()
+                .Include(x => x.MidcPlotRecord)
+                .Include(x => x.MidcLocation)
+                .FirstOrDefaultAsync(x => x.Id == customerId)
+                ?? throw new KeyNotFoundException($"Customer {customerId} was not found.");
+
+            var quotes = db.Quotations.AsNoTracking()
+                .Include(x => x.MidcPlotRecord)
+                .Include(x => x.Plot).ThenInclude(p => p!.Location)
+                .Where(x => x.CustomerId == customerId);
+
+            // the requested quotation, otherwise the customer's latest one
+            Quotations? q = quotationId is int qid
+                ? await quotes.FirstOrDefaultAsync(x => x.Id == qid)
+                : null;
+            q ??= await quotes.OrderByDescending(x => x.Id).FirstOrDefaultAsync();
+
+            q ??= new Quotations
+            {
+                CustomerId = customerId,
+                AreaSqm = c.AreaSqm,
+                MidcRate = c.MidcRate,
+                ConsultancyRate = c.ConsultancyRate,
+                PaymentSchedule = c.PaymentSchedule
+            };
+            return Build(c, q, process);
         }
 
         // first value that is not empty, else a blank line to fill by hand
@@ -72,18 +120,20 @@ namespace ShaydreCrm.Api.Services
         private sealed record ScheduleRow(string Milestone, decimal Percent);
 
         // the schedule typed on the quotation screen
-        private static List<ScheduleRow> ScheduleOf(Quotations q)
+        private static List<ScheduleRow> ScheduleOf(Customer c, Quotations q)
         {
-            try
+            // the quotation's own schedule first, then the one saved on the customer screen
+            foreach (var json in new[] { q.PaymentSchedule, c.PaymentSchedule })
             {
-                if (!string.IsNullOrWhiteSpace(q.PaymentSchedule))
+                if (string.IsNullOrWhiteSpace(json)) continue;
+                try
                 {
                     var rows = JsonSerializer.Deserialize<List<ScheduleRow>>(
-                        q.PaymentSchedule, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+                        json, new JsonSerializerOptions(JsonSerializerDefaults.Web));
                     if (rows is { Count: > 0 }) return rows;
                 }
+                catch (JsonException) { /* bad saved data: try the next source */ }
             }
-            catch (JsonException) { /* bad saved data: use the default stages */ }
 
             return Milestones.Select(m => new ScheduleRow(m.Milestone, m.Pct)).ToList();
         }
@@ -97,7 +147,7 @@ namespace ShaydreCrm.Api.Services
 
             var midcValue = AreaSqm * MidcRate;
             var totalFee = AreaSqm * FeeRate;
-            var schedule = ScheduleOf(q);
+            var schedule = ScheduleOf(c, q);
             var totalPct = schedule.Sum(r => r.Percent);
 
             var clientName = Or(c.CompanyName, "____________________");
@@ -131,7 +181,7 @@ namespace ShaydreCrm.Api.Services
                     col.Item().AlignCenter().Text("MEMORANDUM OF UNDERSTANDING (MOU)").Bold().FontSize(12);
 
                     col.Item().PaddingTop(6).Text(
-                        $"This Memorandum of Understanding (“MOU”) is made and executed on this {DayWithSuffix(DateTime.Now)} " +
+                        $"This Memorandum of Understanding (“MOU”) is made and executed on this {DayWithSuffix(DateTime.UtcNow.AddHours(5.5))} " +
                         $"at {ExecutionPlace}.");
 
                     // ---------- Parties ----------
@@ -176,8 +226,8 @@ namespace ShaydreCrm.Api.Services
                         t.ColumnsDefinition(x => { x.RelativeColumn(1); x.RelativeColumn(2); });
                         Row(t, "Particular", "Details", head: true);
                         Row(t, "MIDC Industrial Area", IndustrialArea);
-                        Row(t, "Plot", $"{PlotNo} ({AreaSqm:0} Sq Mtr)");
-                        Row(t, "Proposed Area", $"{AreaSqm:0} Sq. Mtr");
+                        Row(t, "Plot", $"{PlotNo} ({AreaSqm:0.##} Sq Mtr)");
+                        Row(t, "Proposed Area", $"{AreaSqm:0.##} Sq. Mtr");
                         Row(t, "MIDC Rate / Value", $"{Inr(MidcRate)} per Sq. Mtr.");
                         Row(t, "Approx. MIDC Land Value", Inr(midcValue));
                         Row(t, "Consultancy Fee Rate", $"{Inr(FeeRate)} per Sq. Mtr. (as per present commercial understanding)");
@@ -218,8 +268,8 @@ namespace ShaydreCrm.Api.Services
                     // ---------- 7 ----------
                     Heading(col, "7. CONSULTANCY FEE & PAYMENT SCHEDULE");
                     col.Item().Text(
-                        $"The consultancy fee is {Inr(totalFee)} calculated at {Inr(FeeRate)} per Sq. Mtr. " +
-                        $"{PlotNo.ToUpper()} {AreaSqm:0} SQ. MTR");
+                        $"The consultancy fee is {Inr(totalFee)}, calculated at {Inr(FeeRate)} per Sq. Mtr. " +
+                        $"for Plot {PlotNo.ToUpper()} ({AreaSqm:0.##} Sq. Mtr).");
                     col.Item().Table(t =>
                     {
                         t.ColumnsDefinition(x =>
@@ -297,7 +347,7 @@ namespace ShaydreCrm.Api.Services
                     col.Item().PageBreak();
                     col.Item().Text("SCHEDULE A – PLOT DETAILS").Bold().FontSize(12);
                     col.Item().Text($"Industrial Area: {IndustrialArea}");
-                    col.Item().Text($"Plot No.: {PlotNo} ({AreaSqm:0} Sq Mtr)");
+                    col.Item().Text($"Plot No.: {PlotNo} ({AreaSqm:0.##} Sq Mtr)");
                     col.Item().Text($"MIDC Rate: {Inr(MidcRate)} per Sq. Mtr.");
                     col.Item().Text($"Approx. MIDC Value: {Inr(midcValue)}");
                     col.Item().Text($"Application Process: {Process}");

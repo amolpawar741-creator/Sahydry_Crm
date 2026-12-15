@@ -42,6 +42,8 @@ public class QuotationsController(AppDbContext db) : ControllerBase
                 q.GrandTotal,
                 q.AdvanceAmount,
                 Paid = paid,
+                Payments = q.Payments.OrderBy(p => p.PaymentDate).ThenBy(p => p.Id)
+                    .Select(p => new { p.Id, p.PaymentDate, p.Amount, p.Mode, p.Reference }).ToList(),
                 Outstanding = q.GrandTotal - q.AdvanceAmount - paid,
                 PaymentStatus = q.GrandTotal - q.AdvanceAmount - paid <= 0 ? "Paid" : paid + q.AdvanceAmount > 0 ? "Partial" : "Unpaid"
             };

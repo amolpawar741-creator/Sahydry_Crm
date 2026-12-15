@@ -120,45 +120,43 @@ namespace ShaydreCrm.Api.Controllers
 
             return Ok(new { message = "MOU sent to WhatsApp successfully!" });
         }
+        // Replace your existing DownloadCustomerMou action with this one (same route, same parameters).
         [HttpGet("download-customer-mou/{customerId:int}")]
         public async Task<IActionResult> DownloadCustomerMou(
-    int customerId,
-    [FromQuery] int? quotationId = null,
-    [FromQuery] string process = "Direct Allotment")
+            int customerId,
+            [FromQuery] int? quotationId = null,
+            [FromQuery] string process = "Direct Allotment")
         {
-            var customer = await _db.Customers
-                .AsNoTracking()
-                .FirstOrDefaultAsync(c => c.Id == customerId);
-
+            var customer = await _db.Customers.AsNoTracking().FirstOrDefaultAsync(c => c.Id == customerId);
             if (customer == null)
                 return NotFound(new { message = "Customer not found." });
 
-            // Load quotation with Plot -> Location so the PDF gets real plot details
-            var quotationQuery = _db.Quotations
-                .AsNoTracking()
-                .Include(q => q.Plot)
-                    .ThenInclude(p => p!.Location)
-                .Where(q => q.CustomerId == customerId);
+            // an agent may only download MOUs of their own customers
+            var isAgent = User.IsInRole("Agent");
+            var myAgentId = int.TryParse(User.FindFirst("agentId")?.Value, out var a) ? a : -1;
+            if (isAgent && customer.AgentId != myAgentId)
+                return NotFound(new { message = "Customer not found." });
 
-            // Use a specific quotation if one is passed, otherwise the latest one
-            if (quotationId.HasValue)
-                quotationQuery = quotationQuery.Where(q => q.Id == quotationId.Value);
-
-            var quotation = await quotationQuery
-                .OrderByDescending(q => q.QuotationDate)
-                .ThenByDescending(q => q.Id)
+            // the requested quotation, otherwise the latest one (ids only: the service loads the rest)
+            var quotation = await _db.Quotations.AsNoTracking()
+                .Where(q => q.CustomerId == customerId && (quotationId == null || q.Id == quotationId))
+                .OrderByDescending(q => q.QuotationDate).ThenByDescending(q => q.Id)
+                .Select(q => new { q.Id, q.MidcPlotRecordId, q.PlotId })
                 .FirstOrDefaultAsync();
 
             if (quotation == null)
-                return BadRequest(new { message = "No quotation / plot details saved for this customer yet. Please fill plot details first." });
+                return BadRequest(new { message = "No quotation saved for this customer yet. Please create a quotation first." });
 
-            if (quotation.MidcPlotRecordId == null)
-                return BadRequest(new { message = "The quotation has no plot selected. Please select a plot first." });
+            // a plot can come from the quotation or from the customer
+            if (quotation.MidcPlotRecordId == null && quotation.PlotId == null &&
+                customer.MidcPlotRecordId == null && string.IsNullOrWhiteSpace(customer.PlotNumber))
+                return BadRequest(new { message = "No plot is selected for this customer or quotation. Please select a plot on the customer screen." });
 
             byte[] pdfBytes;
             try
             {
-                pdfBytes = _pdfService.Build(customer, quotation, process);
+                // loads the plot record, old plot / location rows and builds the MOU
+                pdfBytes = await _pdfService.BuildAsync(_db, customerId, quotation.Id, process);
             }
             catch (Exception ex)
             {
