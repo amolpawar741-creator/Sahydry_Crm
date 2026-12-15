@@ -338,4 +338,91 @@ public class QuotationsController(AppDbContext db) : ControllerBase
         })).GeneratePdf();
         return File(bytes, "application/pdf", $"{(q.QuotationNo ?? "Quotation").Replace('/', '-')}.pdf");
     }
+    // ---------- PDF: Expression of Intent letter to the Hon'ble Minister (Industries) ----------
+    const string MinisterName = "Shri. Dr. Uday Samant sir";   // change here if the Minister changes
+
+    [HttpGet("{id:int}/interest-letter")]
+    public async Task<IActionResult> InterestLetter(int id, string? turnover, string? investment, int? employees, string? existingAddress)
+    {
+        var q = await db.Quotations.AsNoTracking()
+            .Include(x => x.Customer).ThenInclude(c => c!.MidcPlotRecord)
+            .Include(x => x.MidcPlotRecord)
+            .FirstOrDefaultAsync(x => x.Id == id);
+        if (q is null) return NotFound();
+
+        var rec = q.MidcPlotRecord ?? q.Customer?.MidcPlotRecord;
+        const string line = "__________";
+        static string Fill(string? s) => string.IsNullOrWhiteSpace(s) ? "__________" : s.Trim();
+
+        string company = Pick(q.Customer?.CompanyName, q.Customer?.ContactPerson);
+        string location = Pick(rec?.IndustrialArea, rec?.District);
+        string plotNo = Pick(rec?.PlotNumber);
+        string area = q.AreaSqm.ToString("#,##0.##", In);
+        string address = Fill(q.Customer?.Address);
+        string existing = Fill(existingAddress);
+        string emp = employees is > 0 ? employees.ToString()! : line;
+        string date = DateTime.Today.ToString("dd/MM/yyyy");
+
+        var bytes = Document.Create(doc => doc.Page(page =>
+        {
+            page.Size(PageSizes.A4); page.Margin(50);
+            page.DefaultTextStyle(t => t.FontSize(11).LineHeight(1.4f));
+
+            page.Header().Column(h =>
+            {
+                h.Item().Text(company.ToUpperInvariant()).Bold().FontSize(18).FontColor(Colors.Orange.Darken3);
+                h.Item().LineHorizontal(1.5f).LineColor(Colors.Blue.Darken2);
+            });
+
+            page.Content().PaddingVertical(14).Column(c =>
+            {
+                c.Spacing(10);
+                c.Item().Row(r =>
+                {
+                    r.RelativeItem().Text("TO,");
+                    r.ConstantItem(100).AlignRight().Text(date);
+                });
+                c.Item().Text(MinisterName + ",");
+                c.Item().Text("Hon’ble Minister (Industries),");
+                c.Item().Text("Govt. of Maharashtra, Mantralaya, Mumbai.");
+
+                c.Item().Text(t =>
+                {
+                    t.Span("Subject: ").Bold();
+                    t.Span($"Expression of Intent to Establish commercial Unit at Plot No. {plotNo} ({area} sq. mtrs.) under expansion purpose in {location} & Request for Execution of MoU.");
+                });
+
+                c.Item().Text("Respected Sir,");
+                c.Item().Text($"We, {company}, wish to express our intent to establish our respective Unit at Plot {plotNo} ({area} sq. mtrs.), {location}. " +
+                    $"As an established entity with an existing annual turnover of {Fill(turnover)}, this expansion is part of our commitment to Maharashtra’s vision of world-class employment generation. " +
+                    $"Our company currently operates at its existing facility at {existing}. " +
+                    $"The proposed demand for Plot {plotNo} ({area} sq. mtrs.) is strategically vital for our business expansion and connectivity.").Justify();
+
+                c.Item().Text("Investment & Economic Impact:").Bold();
+                c.Item().Text($"The Total Proposed Investment for this new unit amounts to ₹ {Fill(investment)}, with a projected employment generation of {emp} persons. " +
+                    "This will also create significant indirect opportunities across allied services. In view of the strategic importance of this project & its alignment with the Government of Maharashtra’s agenda,").Justify();
+
+                c.Item().Text("we humbly request your support for:");
+                c.Item().Text("* Facilitation of necessary approvals & clearance under the single-window system.");
+                c.Item().Text("* Execution of Memorandum of Understanding (MoU) between our organization and the Government of Maharashtra to formalize this initiative.");
+
+                c.Item().PaddingTop(6).Text("Thanking you in advance");
+                c.Item().Text("Yours Faithfully,");
+                c.Item().Text($"For, {company}");
+                c.Item().Height(60);
+                c.Item().Text("Authorised Signatory").Bold();
+                c.Item().Text("(Signature & Company Seal)").FontSize(9).FontColor(Colors.Grey.Darken1);
+            });
+
+            page.Footer().Column(f =>
+            {
+                f.Item().LineHorizontal(1.5f).LineColor(Colors.Orange.Darken2);
+                f.Item().PaddingTop(3).AlignCenter().Text(
+                    $"{company} | {address} | {(string.IsNullOrWhiteSpace(q.Customer?.Email) ? "" : q.Customer!.Email + " | ")}{q.Customer?.Mobile}")
+                    .FontSize(8.5f);
+            });
+        })).GeneratePdf();
+
+        return File(bytes, "application/pdf", $"Interest-Letter-{(q.QuotationNo ?? "Quotation").Replace('/', '-')}.pdf");
+    }
 }
