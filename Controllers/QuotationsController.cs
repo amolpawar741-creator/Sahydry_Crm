@@ -13,6 +13,12 @@ namespace ShaydreCrm.Api.Controllers;
 [ApiController, Authorize, Route("api/quotations")]
 public class QuotationsController(AppDbContext db) : ControllerBase
 {
+    // ---- who is calling? ----
+    bool IsAgent => User.IsInRole("Agent");
+    // -1 matches no customer, so a token without the claim fails safe (sees nothing)
+    int MyAgentId => int.TryParse(User.FindFirst("agentId")?.Value, out var id) ? id : -1;
+    bool CanAccessCustomer(Customer? c) => c is not null && (!IsAgent || c.AgentId == MyAgentId);
+
     public record ScheduleRow(string Milestone, decimal Percent);
     static readonly JsonSerializerOptions Json = new() { PropertyNameCaseInsensitive = true };
     static readonly List<ScheduleRow> DefaultSchedule = new()
@@ -24,8 +30,23 @@ public class QuotationsController(AppDbContext db) : ControllerBase
     [HttpGet]
     public async Task<IActionResult> List(int? customerId)
     {
-        var rows = await db.Quotations.AsNoTracking().Include(q => q.Customer).Include(q => q.Payments)
-            .Where(q => customerId == null || q.CustomerId == customerId).OrderByDescending(q => q.Id).Take(300).ToListAsync();
+        var query = db.Quotations.AsNoTracking()
+            .Include(q => q.Customer)
+            .Include(q => q.Payments)
+            .AsQueryable();
+
+        // Agents only see quotations for their own customers; Admins see all
+        if (IsAgent)
+        {
+            var me = MyAgentId;
+            query = query.Where(q => q.Customer != null && q.Customer.AgentId == me);
+        }
+
+        if (customerId.HasValue)
+            query = query.Where(q => q.CustomerId == customerId.Value);
+
+        var rows = await query.OrderByDescending(q => q.Id).Take(300).ToListAsync();
+
         return Ok(rows.Select(q => {
             var paid = q.Payments.Sum(p => p.Amount) + 0m;
             return new
@@ -42,8 +63,6 @@ public class QuotationsController(AppDbContext db) : ControllerBase
                 q.GrandTotal,
                 q.AdvanceAmount,
                 Paid = paid,
-                Payments = q.Payments.OrderBy(p => p.PaymentDate).ThenBy(p => p.Id)
-                    .Select(p => new { p.Id, p.PaymentDate, p.Amount, p.Mode, p.Reference }).ToList(),
                 Outstanding = q.GrandTotal - q.AdvanceAmount - paid,
                 PaymentStatus = q.GrandTotal - q.AdvanceAmount - paid <= 0 ? "Paid" : paid + q.AdvanceAmount > 0 ? "Partial" : "Unpaid"
             };
@@ -53,19 +72,23 @@ public class QuotationsController(AppDbContext db) : ControllerBase
     [HttpPost]
     public async Task<IActionResult> Create(QuotationCreate d)
     {
-        if (d.AreaSqm <= 0 || d.ConsultancyRate < 0 || d.MidcRate < 0) return BadRequest(new { message = "Area and rates must be positive." });
+        if (d.AreaSqm <= 0 || d.ConsultancyRate < 0 || d.MidcRate < 0)
+            return BadRequest(new { message = "Area and rates must be positive." });
+
         var grand = d.AreaSqm * d.ConsultancyRate * (1 + d.GstPercent / 100);
-        if (d.AdvanceAmount > grand) return BadRequest(new { message = "Advance cannot exceed the total payable." });
-        if (!await db.Customers.AnyAsync(c => c.Id == d.CustomerId)) return NotFound();
+        if (d.AdvanceAmount > grand)
+            return BadRequest(new { message = "Advance cannot exceed the total payable." });
+
+        var cust = await db.Customers.FirstOrDefaultAsync(c => c.Id == d.CustomerId);
+        if (!CanAccessCustomer(cust))
+            return NotFound();
 
         // the quotation plot is a MidcPlotRecords row, and it must be the one saved on the customer
-        if (d.MidcPlotRecordId != null &&
-            !await db.Customers.AnyAsync(c => c.Id == d.CustomerId && c.MidcPlotRecordId == d.MidcPlotRecordId))
+        if (d.MidcPlotRecordId != null && cust!.MidcPlotRecordId != d.MidcPlotRecordId)
             return BadRequest(new { message = "This plot is not linked to the selected customer." });
 
         // use the plot sent from the screen, otherwise the one saved on the customer
-        int? plotRecordId = d.MidcPlotRecordId ??
-            await db.Customers.Where(c => c.Id == d.CustomerId).Select(c => c.MidcPlotRecordId).FirstOrDefaultAsync();
+        int? plotRecordId = d.MidcPlotRecordId ?? cust!.MidcPlotRecordId;
 
         // payment schedule typed in on the screen: [{ milestone, percent }], must total 100%
         string? schedule = null;
@@ -95,7 +118,6 @@ public class QuotationsController(AppDbContext db) : ControllerBase
             PaymentSchedule = schedule
         };
         db.Quotations.Add(q);
-        var cust = await db.Customers.FindAsync(d.CustomerId);
         if (cust!.Stage < PipelineStage.QuotationSubmitted) cust.Stage = PipelineStage.QuotationSubmitted;
         await db.SaveChangesAsync();
         await db.Entry(q).ReloadAsync();                       // read DB-computed columns
@@ -105,20 +127,37 @@ public class QuotationsController(AppDbContext db) : ControllerBase
     [HttpPost("{id:int}/payments")]
     public async Task<IActionResult> AddPayment(int id, PaymentCreate d)
     {
-        var q = await db.Quotations.Include(x => x.Payments).FirstOrDefaultAsync(x => x.Id == id);
-        if (q is null) return NotFound();
+        var q = await db.Quotations
+            .Include(x => x.Customer)
+            .Include(x => x.Payments)
+            .FirstOrDefaultAsync(x => x.Id == id);
+        if (q is null || !CanAccessCustomer(q.Customer))
+            return NotFound();
+
         var outstanding = q.GrandTotal - q.AdvanceAmount - q.Payments.Sum(p => p.Amount);
-        if (d.Amount <= 0 || d.Amount > outstanding) return BadRequest(new { message = $"Amount must be between 0 and {outstanding:N2}." });
-        db.Payments.Add(new Payment { QuotationId = id, PaymentDate = d.PaymentDate, Amount = d.Amount, Mode = d.Mode, Reference = d.Reference });
-        await db.SaveChangesAsync(); return Ok();
+        if (d.Amount <= 0 || d.Amount > outstanding)
+            return BadRequest(new { message = $"Amount must be between 0 and {outstanding:N2}." });
+
+        db.Payments.Add(new Payment
+        {
+            QuotationId = id,
+            PaymentDate = d.PaymentDate,
+            Amount = d.Amount,
+            Mode = d.Mode,
+            Reference = d.Reference
+        });
+        await db.SaveChangesAsync();
+        return Ok();
     }
 
     // The plot saved on the selected customer (a MidcPlotRecords row), with its area and rate
     [HttpGet("customer-plots/{customerId:int}")]
     public async Task<IActionResult> CustomerPlots(int customerId)
     {
-        var recordId = await db.Customers.Where(c => c.Id == customerId)
-            .Select(c => c.MidcPlotRecordId).FirstOrDefaultAsync();
+        var recordId = await db.Customers
+            .Where(c => c.Id == customerId && (!IsAgent || c.AgentId == MyAgentId))
+            .Select(c => c.MidcPlotRecordId)
+            .FirstOrDefaultAsync();
         if (recordId is null) return Ok(Array.Empty<object>());
 
         return Ok(await db.MidcPlotRecords.AsNoTracking().Where(r => r.Id == recordId)
@@ -130,11 +169,8 @@ public class QuotationsController(AppDbContext db) : ControllerBase
     [HttpGet("customer-defaults/{customerId:int}")]
     public async Task<IActionResult> CustomerDefaults(int customerId)
     {
-        var isAgent = User.IsInRole("Agent");
-        var agentId = int.TryParse(User.FindFirst("agentId")?.Value, out var a) ? a : -1;
-
         var c = await db.Customers.AsNoTracking().Include(x => x.MidcPlotRecord)
-            .FirstOrDefaultAsync(x => x.Id == customerId && (!isAgent || x.AgentId == agentId));
+            .FirstOrDefaultAsync(x => x.Id == customerId && (!IsAgent || x.AgentId == MyAgentId));
         if (c is null) return NotFound();
 
         var rec = c.MidcPlotRecord;
@@ -224,7 +260,8 @@ public class QuotationsController(AppDbContext db) : ControllerBase
             .Include(x => x.MidcPlotRecord)
             .Include(x => x.Plot).ThenInclude(p => p!.Location)
             .FirstOrDefaultAsync(x => x.Id == id);
-        if (q is null) return NotFound();
+        if (q is null || !CanAccessCustomer(q.Customer))
+            return NotFound();
 
         // amounts follow the screen: fee = area x consultancy rate, plot value = area x MIDC rate
         decimal fee = q.AreaSqm * q.ConsultancyRate, plotValue = q.AreaSqm * q.MidcRate;
@@ -337,92 +374,5 @@ public class QuotationsController(AppDbContext db) : ControllerBase
             page.Footer().AlignCenter().Text(t => { t.Span("Page "); t.CurrentPageNumber(); t.Span(" of "); t.TotalPages(); });
         })).GeneratePdf();
         return File(bytes, "application/pdf", $"{(q.QuotationNo ?? "Quotation").Replace('/', '-')}.pdf");
-    }
-    // ---------- PDF: Expression of Intent letter to the Hon'ble Minister (Industries) ----------
-    const string MinisterName = "Shri. Dr. Uday Samant sir";   // change here if the Minister changes
-
-    [HttpGet("{id:int}/interest-letter")]
-    public async Task<IActionResult> InterestLetter(int id, string? turnover, string? investment, int? employees, string? existingAddress)
-    {
-        var q = await db.Quotations.AsNoTracking()
-            .Include(x => x.Customer).ThenInclude(c => c!.MidcPlotRecord)
-            .Include(x => x.MidcPlotRecord)
-            .FirstOrDefaultAsync(x => x.Id == id);
-        if (q is null) return NotFound();
-
-        var rec = q.MidcPlotRecord ?? q.Customer?.MidcPlotRecord;
-        const string line = "__________";
-        static string Fill(string? s) => string.IsNullOrWhiteSpace(s) ? "__________" : s.Trim();
-
-        string company = Pick(q.Customer?.CompanyName, q.Customer?.ContactPerson);
-        string location = Pick(rec?.IndustrialArea, rec?.District);
-        string plotNo = Pick(rec?.PlotNumber);
-        string area = q.AreaSqm.ToString("#,##0.##", In); 
-        string address = Fill(q.Customer?.Address);
-        string existing = Fill(existingAddress);
-        string emp = employees is > 0 ? employees.ToString()! : line;
-        string date = DateTime.Today.ToString("dd/MM/yyyy");
-
-        var bytes = Document.Create(doc => doc.Page(page =>
-        {
-            page.Size(PageSizes.A4); page.Margin(50);
-            page.DefaultTextStyle(t => t.FontSize(11).LineHeight(1.4f));
-
-            page.Header().Column(h =>
-            {
-                h.Item().Text(company.ToUpperInvariant()).Bold().FontSize(18).FontColor(Colors.Orange.Darken3);
-                h.Item().LineHorizontal(1.5f).LineColor(Colors.Blue.Darken2);
-            });
-
-            page.Content().PaddingVertical(14).Column(c =>
-            {
-                c.Spacing(10);
-                c.Item().Row(r =>
-                {
-                    r.RelativeItem().Text("TO,");
-                    r.ConstantItem(100).AlignRight().Text(date);
-                });
-                c.Item().Text(MinisterName + ",");
-                c.Item().Text("Hon’ble Minister (Industries),");
-                c.Item().Text("Govt. of Maharashtra, Mantralaya, Mumbai.");
-
-                c.Item().Text(t =>
-                {
-                    t.Span("Subject: ").Bold();
-                    t.Span($"Expression of Intent to Establish commercial Unit at Plot No. {plotNo} ({area} sq. mtrs.) under expansion purpose in {location} & Request for Execution of MoU.");
-                });
-
-                c.Item().Text("Respected Sir,");
-                c.Item().Text($"We, {company}, wish to express our intent to establish our respective Unit at Plot {plotNo} ({area} sq. mtrs.), {location}. " +
-                    $"As an established entity with an existing annual turnover of {Fill(turnover)}, this expansion is part of our commitment to Maharashtra’s vision of world-class employment generation. " +
-                    $"Our company currently operates at its existing facility at {existing}. " +
-                    $"The proposed demand for Plot {plotNo} ({area} sq. mtrs.) is strategically vital for our business expansion and connectivity.").Justify();
-
-                c.Item().Text("Investment & Economic Impact:").Bold();
-                c.Item().Text($"The Total Proposed Investment for this new unit amounts to ₹ {Fill(investment)}, with a projected employment generation of {emp} persons. " +
-                    "This will also create significant indirect opportunities across allied services. In view of the strategic importance of this project & its alignment with the Government of Maharashtra’s agenda,").Justify();
-
-                c.Item().Text("we humbly request your support for:");
-                c.Item().Text("* Facilitation of necessary approvals & clearance under the single-window system.");
-                c.Item().Text("* Execution of Memorandum of Understanding (MoU) between our organization and the Government of Maharashtra to formalize this initiative.");
-
-                c.Item().PaddingTop(6).Text("Thanking you in advance");
-                c.Item().Text("Yours Faithfully,");
-                c.Item().Text($"For, {company}");
-                c.Item().Height(60);
-                c.Item().Text("Authorised Signatory").Bold();
-                c.Item().Text("(Signature & Company Seal)").FontSize(9).FontColor(Colors.Grey.Darken1);
-            });
-
-            page.Footer().Column(f =>
-            {
-                f.Item().LineHorizontal(1.5f).LineColor(Colors.Orange.Darken2);
-                f.Item().PaddingTop(3).AlignCenter().Text(
-                    $"{company} | {address} | {(string.IsNullOrWhiteSpace(q.Customer?.Email) ? "" : q.Customer!.Email + " | ")}{q.Customer?.Mobile}")
-                    .FontSize(8.5f);
-            });
-        })).GeneratePdf();
-
-        return File(bytes, "application/pdf", $"Interest-Letter-{(q.QuotationNo ?? "Quotation").Replace('/', '-')}.pdf");
     }
 }
