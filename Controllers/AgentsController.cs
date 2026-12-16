@@ -18,18 +18,19 @@ public class AgentCreateResponse : Agent
     public string? TemporaryPassword { get; set; } // only set when the API generated the password
 }
 
-// TODO: change to [Authorize(Roles = "Admin")] once TokenService puts the Role claim in the JWT,
-//       so that agents cannot call these endpoints.
 [ApiController, Authorize(Roles = "Admin"), Route("api/agents")]
 public class AgentsController(AppDbContext db) : ControllerBase
 {
     [HttpGet]
     public async Task<List<Agent>> List(bool activeOnly = false) =>
-        await db.Agents.Where(a => !activeOnly || a.IsActive).OrderBy(a => a.Name).ToListAsync();
+        await db.Agents
+            .Where(a => !a.IsDeleted && (!activeOnly || a.IsActive))
+            .OrderBy(a => a.Name)
+            .ToListAsync();
 
     [HttpGet("{id:int}")]
     public async Task<ActionResult<Agent>> Get(int id) =>
-        await db.Agents.FindAsync(id) is { } a ? a : NotFound();
+        await db.Agents.FirstOrDefaultAsync(a => a.Id == id && !a.IsDeleted) is { } a ? a : NotFound();
 
     // Creates the Agent AND its login (LoginNames row) in one transaction
     [HttpPost]
@@ -56,6 +57,7 @@ public class AgentsController(AppDbContext db) : ControllerBase
             Region = req.Region,
             JoinDate = req.JoinDate,
             IsActive = req.IsActive,
+            IsDeleted = false,
             CommissionTerms = req.CommissionTerms
         };
 
@@ -86,6 +88,7 @@ public class AgentsController(AppDbContext db) : ControllerBase
             Region = a.Region,
             JoinDate = a.JoinDate,
             IsActive = a.IsActive,
+            IsDeleted = a.IsDeleted,
             CommissionTerms = a.CommissionTerms,
             Username = mobile,
             TemporaryPassword = generated ? password : null
@@ -96,7 +99,8 @@ public class AgentsController(AppDbContext db) : ControllerBase
     [HttpPut("{id:int}")]
     public async Task<IActionResult> Update(int id, Agent a)
     {
-        var e = await db.Agents.FindAsync(id); if (e is null) return NotFound();
+        var e = await db.Agents.FirstOrDefaultAsync(x => x.Id == id && !x.IsDeleted);
+        if (e is null) return NotFound();
         var mobile = a.Mobile?.Trim() ?? e.Mobile;
 
         // keep the login in sync: name, username (= mobile), active flag
@@ -114,18 +118,49 @@ public class AgentsController(AppDbContext db) : ControllerBase
         }
 
         e.Name = a.Name; e.Mobile = mobile; e.Email = a.Email; e.Address = a.Address; e.Region = a.Region;
-        e.JoinDate = a.JoinDate;                                             // was being dropped
-        e.CommissionTerms = a.CommissionTerms; e.IsActive = a.IsActive;     // deactivate instead of delete
+        e.JoinDate = a.JoinDate;
+        e.CommissionTerms = a.CommissionTerms; e.IsActive = a.IsActive;
         await db.SaveChangesAsync(); return NoContent();
+    }
+
+    // Soft-deletes the RO (IsDeleted = true, IsActive = false) and disables their login
+    [HttpDelete("{id:int}")]
+    public async Task<IActionResult> Delete(int id)
+    {
+        var e = await db.Agents.FirstOrDefaultAsync(x => x.Id == id && !x.IsDeleted);
+        if (e is null) return NotFound();
+
+        e.IsDeleted = true;
+        e.IsActive = false;
+
+        var login = await db.LoginNames.FirstOrDefaultAsync(l => l.AgentId == id);
+        if (login != null)
+        {
+            login.IsActive = false;
+        }
+
+        db.AuditLogs.Add(new AuditLog
+        {
+            UserName = User.Identity?.Name,
+            Action = "Delete",
+            Entity = "Agent",
+            EntityId = id,
+            Details = e.Name
+        });
+
+        await db.SaveChangesAsync();
+        return NoContent();
     }
 
     // ---- login management ----
 
-    // Login status of all agents in ONE call (used by the Agents page)
+    // Login status of all active (non-deleted) agents in ONE call (used by the Agents page)
     [HttpGet("logins")]
     public async Task<IActionResult> Logins() =>
-        Ok(await db.LoginNames.AsNoTracking().Where(l => l.AgentId != null)
-            .Select(l => new { agentId = l.AgentId, username = l.Username, isActive = l.IsActive }).ToListAsync());
+        Ok(await db.LoginNames.AsNoTracking()
+            .Where(l => l.AgentId != null && !l.Agent!.IsDeleted)
+            .Select(l => new { agentId = l.AgentId, username = l.Username, isActive = l.IsActive })
+            .ToListAsync());
 
     // Does this agent have a login?
     [HttpGet("{id:int}/login")]
@@ -139,7 +174,8 @@ public class AgentsController(AppDbContext db) : ControllerBase
     [HttpPost("{id:int}/create-login")]
     public async Task<IActionResult> CreateLogin(int id, [FromBody] PasswordBody? body)
     {
-        var a = await db.Agents.FindAsync(id); if (a is null) return NotFound();
+        var a = await db.Agents.FirstOrDefaultAsync(x => x.Id == id && !x.IsDeleted);
+        if (a is null) return NotFound();
         if (await db.LoginNames.AnyAsync(l => l.AgentId == id))
             return Conflict(new { message = "This agent already has a login." });
         if (await db.LoginNames.AnyAsync(l => l.Username == a.Mobile))
@@ -166,7 +202,7 @@ public class AgentsController(AppDbContext db) : ControllerBase
     [HttpPost("{id:int}/reset-password")]
     public async Task<IActionResult> ResetPassword(int id, [FromBody] PasswordBody? body)
     {
-        var login = await db.LoginNames.FirstOrDefaultAsync(l => l.AgentId == id);
+        var login = await db.LoginNames.FirstOrDefaultAsync(l => l.AgentId == id && !l.Agent!.IsDeleted);
         if (login is null) return NotFound(new { message = "This agent has no login yet." });
 
         var generated = string.IsNullOrWhiteSpace(body?.Password);
@@ -217,7 +253,7 @@ public static class AgentStats
             .Where(x => x.AgentId != null).GroupBy(x => x.AgentId!.Value)
             .Select(g => new { Id = g.Key, Sum = g.Sum(x => x.Amount) }).ToDictionaryAsync(x => x.Id);
 
-        var agents = await db.Agents.Where(a => a.IsActive).ToListAsync();
+        var agents = await db.Agents.Where(a => !a.IsDeleted).ToListAsync();
         return agents.Select(a => new AgentPerformanceRow(a.Id, a.AgentCode, a.Name,
             c1.GetValueOrDefault(a.Id)?.Total ?? 0, c1.GetValueOrDefault(a.Id)?.Active ?? 0, c1.GetValueOrDefault(a.Id)?.Done ?? 0,
             f1.GetValueOrDefault(a.Id)?.Calls ?? 0, f1.GetValueOrDefault(a.Id)?.Meet ?? 0, f1.GetValueOrDefault(a.Id)?.Site ?? 0,

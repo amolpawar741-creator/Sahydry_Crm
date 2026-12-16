@@ -37,6 +37,7 @@ public class Agent
     public string? Region { get; set; }
     public DateTime JoinDate { get; set; } = DateTime.Today;
     public bool IsActive { get; set; } = true;
+    public bool IsDeleted { get; set; } = false;
     public string? CommissionTerms { get; set; }
 }
 
@@ -189,6 +190,7 @@ public class Quotations
     public DateTime? ValidUntil { get; set; }
     public string? Remarks { get; set; }
     public string? PaymentSchedule { get; set; }         // JSON: [{ "milestone": "...", "percent": 5 }, ...]
+    public bool IsDeleted { get; set; } = false;
     public List<Payment> Payments { get; set; } = new();
 }
 

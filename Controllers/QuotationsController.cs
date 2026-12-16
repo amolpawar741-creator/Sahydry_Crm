@@ -13,12 +13,6 @@ namespace ShaydreCrm.Api.Controllers;
 [ApiController, Authorize, Route("api/quotations")]
 public class QuotationsController(AppDbContext db) : ControllerBase
 {
-    // ---- who is calling? ----
-    bool IsAgent => User.IsInRole("Agent");
-    // -1 matches no customer, so a token without the claim fails safe (sees nothing)
-    int MyAgentId => int.TryParse(User.FindFirst("agentId")?.Value, out var id) ? id : -1;
-    bool CanAccessCustomer(Customer? c) => c is not null && (!IsAgent || c.AgentId == MyAgentId);
-
     public record ScheduleRow(string Milestone, decimal Percent);
     static readonly JsonSerializerOptions Json = new() { PropertyNameCaseInsensitive = true };
     static readonly List<ScheduleRow> DefaultSchedule = new()
@@ -27,26 +21,24 @@ public class QuotationsController(AppDbContext db) : ControllerBase
         new("LAC / Offer Stage", 50), new("Allotment / Compliance Stage", 25), new("Final Coordination / Possession Support", 15)
     };
 
+    bool IsAgent => User.IsInRole("Agent");
+    int MyAgentId => int.TryParse(User.FindFirst("agentId")?.Value, out var a) ? a : -1;
+
     [HttpGet]
     public async Task<IActionResult> List(int? customerId)
     {
         var query = db.Quotations.AsNoTracking()
             .Include(q => q.Customer)
             .Include(q => q.Payments)
-            .AsQueryable();
+            .Where(q => !q.IsDeleted && (customerId == null || q.CustomerId == customerId));
 
-        // Agents only see quotations for their own customers; Admins see all
         if (IsAgent)
         {
             var me = MyAgentId;
             query = query.Where(q => q.Customer != null && q.Customer.AgentId == me);
         }
 
-        if (customerId.HasValue)
-            query = query.Where(q => q.CustomerId == customerId.Value);
-
         var rows = await query.OrderByDescending(q => q.Id).Take(300).ToListAsync();
-
         return Ok(rows.Select(q => {
             var paid = q.Payments.Sum(p => p.Amount) + 0m;
             return new
@@ -72,23 +64,19 @@ public class QuotationsController(AppDbContext db) : ControllerBase
     [HttpPost]
     public async Task<IActionResult> Create(QuotationCreate d)
     {
-        if (d.AreaSqm <= 0 || d.ConsultancyRate < 0 || d.MidcRate < 0)
-            return BadRequest(new { message = "Area and rates must be positive." });
-
+        if (d.AreaSqm <= 0 || d.ConsultancyRate < 0 || d.MidcRate < 0) return BadRequest(new { message = "Area and rates must be positive." });
         var grand = d.AreaSqm * d.ConsultancyRate * (1 + d.GstPercent / 100);
-        if (d.AdvanceAmount > grand)
-            return BadRequest(new { message = "Advance cannot exceed the total payable." });
-
-        var cust = await db.Customers.FirstOrDefaultAsync(c => c.Id == d.CustomerId);
-        if (!CanAccessCustomer(cust))
-            return NotFound();
+        if (d.AdvanceAmount > grand) return BadRequest(new { message = "Advance cannot exceed the total payable." });
+        if (!await db.Customers.AnyAsync(c => c.Id == d.CustomerId)) return NotFound();
 
         // the quotation plot is a MidcPlotRecords row, and it must be the one saved on the customer
-        if (d.MidcPlotRecordId != null && cust!.MidcPlotRecordId != d.MidcPlotRecordId)
+        if (d.MidcPlotRecordId != null &&
+            !await db.Customers.AnyAsync(c => c.Id == d.CustomerId && c.MidcPlotRecordId == d.MidcPlotRecordId))
             return BadRequest(new { message = "This plot is not linked to the selected customer." });
 
         // use the plot sent from the screen, otherwise the one saved on the customer
-        int? plotRecordId = d.MidcPlotRecordId ?? cust!.MidcPlotRecordId;
+        int? plotRecordId = d.MidcPlotRecordId ??
+            await db.Customers.Where(c => c.Id == d.CustomerId).Select(c => c.MidcPlotRecordId).FirstOrDefaultAsync();
 
         // payment schedule typed in on the screen: [{ milestone, percent }], must total 100%
         string? schedule = null;
@@ -115,49 +103,58 @@ public class QuotationsController(AppDbContext db) : ControllerBase
             PaymentTerms = d.PaymentTerms,
             ValidUntil = d.ValidUntil,
             Remarks = d.Remarks,
-            PaymentSchedule = schedule
+            PaymentSchedule = schedule,
+            IsDeleted = false
         };
         db.Quotations.Add(q);
+        var cust = await db.Customers.FindAsync(d.CustomerId);
         if (cust!.Stage < PipelineStage.QuotationSubmitted) cust.Stage = PipelineStage.QuotationSubmitted;
         await db.SaveChangesAsync();
         await db.Entry(q).ReloadAsync();                       // read DB-computed columns
         return Ok(q);
     }
 
-    [HttpPost("{id:int}/payments")]
-    public async Task<IActionResult> AddPayment(int id, PaymentCreate d)
+    // Soft-deletes the quotation (IsDeleted = true)
+    [HttpDelete("{id:int}")]
+    public async Task<IActionResult> Delete(int id)
     {
         var q = await db.Quotations
             .Include(x => x.Customer)
-            .Include(x => x.Payments)
-            .FirstOrDefaultAsync(x => x.Id == id);
-        if (q is null || !CanAccessCustomer(q.Customer))
-            return NotFound();
+            .FirstOrDefaultAsync(x => x.Id == id && !x.IsDeleted);
+        if (q is null) return NotFound();
+        if (IsAgent && q.Customer?.AgentId != MyAgentId) return NotFound();
 
-        var outstanding = q.GrandTotal - q.AdvanceAmount - q.Payments.Sum(p => p.Amount);
-        if (d.Amount <= 0 || d.Amount > outstanding)
-            return BadRequest(new { message = $"Amount must be between 0 and {outstanding:N2}." });
-
-        db.Payments.Add(new Payment
+        q.IsDeleted = true;
+        db.AuditLogs.Add(new AuditLog
         {
-            QuotationId = id,
-            PaymentDate = d.PaymentDate,
-            Amount = d.Amount,
-            Mode = d.Mode,
-            Reference = d.Reference
+            UserName = User.Identity?.Name,
+            Action = "Delete",
+            Entity = "Quotation",
+            EntityId = id,
+            Details = q.QuotationNo
         });
+
         await db.SaveChangesAsync();
-        return Ok();
+        return NoContent();
+    }
+
+    [HttpPost("{id:int}/payments")]
+    public async Task<IActionResult> AddPayment(int id, PaymentCreate d)
+    {
+        var q = await db.Quotations.Include(x => x.Payments).FirstOrDefaultAsync(x => x.Id == id && !x.IsDeleted);
+        if (q is null) return NotFound();
+        var outstanding = q.GrandTotal - q.AdvanceAmount - q.Payments.Sum(p => p.Amount);
+        if (d.Amount <= 0 || d.Amount > outstanding) return BadRequest(new { message = $"Amount must be between 0 and {outstanding:N2}." });
+        db.Payments.Add(new Payment { QuotationId = id, PaymentDate = d.PaymentDate, Amount = d.Amount, Mode = d.Mode, Reference = d.Reference });
+        await db.SaveChangesAsync(); return Ok();
     }
 
     // The plot saved on the selected customer (a MidcPlotRecords row), with its area and rate
     [HttpGet("customer-plots/{customerId:int}")]
     public async Task<IActionResult> CustomerPlots(int customerId)
     {
-        var recordId = await db.Customers
-            .Where(c => c.Id == customerId && (!IsAgent || c.AgentId == MyAgentId))
-            .Select(c => c.MidcPlotRecordId)
-            .FirstOrDefaultAsync();
+        var recordId = await db.Customers.Where(c => c.Id == customerId)
+            .Select(c => c.MidcPlotRecordId).FirstOrDefaultAsync();
         if (recordId is null) return Ok(Array.Empty<object>());
 
         return Ok(await db.MidcPlotRecords.AsNoTracking().Where(r => r.Id == recordId)
@@ -169,8 +166,11 @@ public class QuotationsController(AppDbContext db) : ControllerBase
     [HttpGet("customer-defaults/{customerId:int}")]
     public async Task<IActionResult> CustomerDefaults(int customerId)
     {
+        var isAgent = User.IsInRole("Agent");
+        var agentId = int.TryParse(User.FindFirst("agentId")?.Value, out var a) ? a : -1;
+
         var c = await db.Customers.AsNoTracking().Include(x => x.MidcPlotRecord)
-            .FirstOrDefaultAsync(x => x.Id == customerId && (!IsAgent || x.AgentId == MyAgentId));
+            .FirstOrDefaultAsync(x => x.Id == customerId && (!isAgent || x.AgentId == agentId));
         if (c is null) return NotFound();
 
         var rec = c.MidcPlotRecord;
@@ -259,9 +259,8 @@ public class QuotationsController(AppDbContext db) : ControllerBase
             .Include(x => x.Customer).ThenInclude(c => c!.MidcPlotRecord)   // fallback: the plot saved on the customer
             .Include(x => x.MidcPlotRecord)
             .Include(x => x.Plot).ThenInclude(p => p!.Location)
-            .FirstOrDefaultAsync(x => x.Id == id);
-        if (q is null || !CanAccessCustomer(q.Customer))
-            return NotFound();
+            .FirstOrDefaultAsync(x => x.Id == id && !x.IsDeleted);
+        if (q is null) return NotFound();
 
         // amounts follow the screen: fee = area x consultancy rate, plot value = area x MIDC rate
         decimal fee = q.AreaSqm * q.ConsultancyRate, plotValue = q.AreaSqm * q.MidcRate;
