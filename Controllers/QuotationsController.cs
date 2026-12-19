@@ -137,16 +137,116 @@ public class QuotationsController(AppDbContext db) : ControllerBase
         await db.SaveChangesAsync();
         return NoContent();
     }
+    // returns null when there is no schedule; sets `error` when it is not valid
+    static string? NormalizeSchedule(string? json, out string? error)
+    {
+        error = null;
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        List<ScheduleRow>? rows;
+        try { rows = JsonSerializer.Deserialize<List<ScheduleRow>>(json, Json); } catch { rows = null; }
+        if (rows is null || rows.Count == 0 || rows.Any(r => string.IsNullOrWhiteSpace(r.Milestone) || r.Percent < 0))
+        { error = "The payment schedule is not valid."; return null; }
+        if (Math.Abs(rows.Sum(r => r.Percent) - 100m) > 0.01m)
+        { error = "The payment schedule must add up to 100%."; return null; }
+        return JsonSerializer.Serialize(rows);
+    }
+
+    // one quotation, to fill the edit form
+    [HttpGet("{id:int}")]
+    public async Task<IActionResult> GetOne(int id)
+    {
+        var q = await db.Quotations.AsNoTracking()
+            .Include(x => x.Customer).Include(x => x.MidcPlotRecord)
+            .FirstOrDefaultAsync(x => x.Id == id && !x.IsDeleted);
+        if (q is null || (IsAgent && q.Customer?.AgentId != MyAgentId)) return NotFound();
+
+        var rec = q.MidcPlotRecord;
+        return Ok(new
+        {
+            q.Id,
+            q.QuotationNo,
+            q.CustomerId,
+            q.AreaSqm,
+            q.MidcRate,
+            q.ConsultancyRate,
+            q.GstPercent,
+            q.AdvanceAmount,
+            q.PaymentTerms,
+            q.ValidUntil,
+            q.Remarks,
+            q.PaymentSchedule,
+            q.MidcPlotRecordId,
+            Customer = new { q.Customer!.CompanyName, q.Customer.ContactPerson, q.Customer.Mobile, q.Customer.Email },
+            Plot = rec == null ? null : new { rec.Id, Location = rec.IndustrialArea, rec.PlotNumber, rec.AreaSqm, rec.RatePerSqm }
+        });
+    }
+
+    // edit an existing quotation (the customer and the GST % stay as they were)
+    [HttpPut("{id:int}")]
+    public async Task<IActionResult> Update(int id, QuotationCreate d)
+    {
+        var q = await db.Quotations.Include(x => x.Customer).Include(x => x.Payments)
+            .FirstOrDefaultAsync(x => x.Id == id && !x.IsDeleted);
+        if (q is null || (IsAgent && q.Customer?.AgentId != MyAgentId)) return NotFound();
+
+        if (d.AreaSqm <= 0 || d.ConsultancyRate < 0 || d.MidcRate < 0 || d.AdvanceAmount < 0)
+            return BadRequest(new { message = "Area and rates must be positive." });
+
+        // the new total must still cover what has already been received
+        var grand = d.AreaSqm * d.ConsultancyRate * (1 + q.GstPercent / 100);
+        var received = d.AdvanceAmount + q.Payments.Sum(p => p.Amount);
+        if (received > grand)
+            return BadRequest(new { message = $"Advance plus payments already received (₹{received:N2}) cannot be more than the total payable (₹{grand:N2})." });
+
+        if (d.MidcPlotRecordId != null)
+        {
+            if (!await db.Customers.AnyAsync(c => c.Id == q.CustomerId && c.MidcPlotRecordId == d.MidcPlotRecordId))
+                return BadRequest(new { message = "This plot is not linked to the quotation's customer." });
+            q.MidcPlotRecordId = d.MidcPlotRecordId;
+        }
+
+        var schedule = NormalizeSchedule(d.PaymentSchedule, out var scheduleError);
+        if (scheduleError != null) return BadRequest(new { message = scheduleError });
+        if (schedule != null) q.PaymentSchedule = schedule;
+
+        q.AreaSqm = d.AreaSqm;
+        q.MidcRate = d.MidcRate;
+        q.ConsultancyRate = d.ConsultancyRate;
+        q.AdvanceAmount = d.AdvanceAmount;
+        q.PaymentTerms = d.PaymentTerms;
+        q.ValidUntil = d.ValidUntil;
+        if (d.Remarks != null) q.Remarks = d.Remarks;
+
+        db.AuditLogs.Add(new AuditLog { UserName = User.Identity?.Name, Action = "Update", Entity = "Quotation", EntityId = id, Details = q.QuotationNo });
+        await db.SaveChangesAsync();   // the database recalculates plot value, fee and totals
+        return NoContent();
+    }
 
     [HttpPost("{id:int}/payments")]
     public async Task<IActionResult> AddPayment(int id, PaymentCreate d)
     {
-        var q = await db.Quotations.Include(x => x.Payments).FirstOrDefaultAsync(x => x.Id == id && !x.IsDeleted);
-        if (q is null) return NotFound();
+        //var q = await db.Quotations.Include(x => x.Payments).FirstOrDefaultAsync(x => x.Id == id && !x.IsDeleted);
+        //if (q is null) return NotFound();
+        var q = await db.Quotations.Include(x => x.Payments).Include(x => x.Customer)
+    .FirstOrDefaultAsync(x => x.Id == id && !x.IsDeleted);
+        if (q is null || (IsAgent && q.Customer?.AgentId != MyAgentId)) return NotFound();
         var outstanding = q.GrandTotal - q.AdvanceAmount - q.Payments.Sum(p => p.Amount);
         if (d.Amount <= 0 || d.Amount > outstanding) return BadRequest(new { message = $"Amount must be between 0 and {outstanding:N2}." });
         db.Payments.Add(new Payment { QuotationId = id, PaymentDate = d.PaymentDate, Amount = d.Amount, Mode = d.Mode, Reference = d.Reference });
         await db.SaveChangesAsync(); return Ok();
+    }
+    // payment history of one quotation
+    [HttpGet("{id:int}/payments")]
+    public async Task<IActionResult> GetPayments(int id)
+    {
+        var q = await db.Quotations.AsNoTracking().Include(x => x.Customer)
+            .FirstOrDefaultAsync(x => x.Id == id && !x.IsDeleted);
+        if (q is null || (IsAgent && q.Customer?.AgentId != MyAgentId)) return NotFound();
+
+        return Ok(await db.Payments.AsNoTracking().Where(p => p.QuotationId == id)
+            .OrderByDescending(p => p.PaymentDate).ThenByDescending(p => p.Id)
+            .Select(p => new { p.Id, p.PaymentDate, p.Amount, p.Mode, p.Reference })
+            .ToListAsync());
     }
 
     // The plot saved on the selected customer (a MidcPlotRecords row), with its area and rate
