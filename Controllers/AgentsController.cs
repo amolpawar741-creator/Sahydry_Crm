@@ -21,6 +21,30 @@ public class AgentCreateResponse : Agent
 [ApiController, Authorize(Roles = "Admin"), Route("api/agents")]
 public class AgentsController(AppDbContext db) : ControllerBase
 {
+    // A username is "taken" only by a login that belongs to a live agent or to a non-agent user (e.g. Admin).
+    // Logins of deleted agents do not block the number: they are renamed out of the way (see ReleaseUsernameAsync).
+    private Task<bool> UsernameTaken(string username, int? exceptLoginId = null) =>
+        db.LoginNames.AnyAsync(l => l.Username == username
+                                    && (exceptLoginId == null || l.Id != exceptLoginId)
+                                    && (l.AgentId == null || !l.Agent!.IsDeleted));
+
+    // Frees the username held by logins of deleted agents, so the number can be used again.
+    // The old login row is kept (renamed + disabled), so history is not lost. Saves immediately.
+    private async Task ReleaseUsernameAsync(string username)
+    {
+        var stale = await db.LoginNames
+            .Where(l => l.Username == username && l.AgentId != null && l.Agent!.IsDeleted)
+            .ToListAsync();
+        if (stale.Count == 0) return;
+
+        foreach (var l in stale)
+        {
+            l.Username = $"{l.Username}~deleted{l.AgentId}";
+            l.IsActive = false;
+        }
+        await db.SaveChangesAsync();
+    }
+
     [HttpGet]
     public async Task<List<Agent>> List(bool activeOnly = false) =>
         await db.Agents
@@ -40,7 +64,8 @@ public class AgentsController(AppDbContext db) : ControllerBase
         if (string.IsNullOrWhiteSpace(req.Name) || string.IsNullOrWhiteSpace(mobile))
             return BadRequest(new { message = "Name and mobile are required." });
 
-        if (await db.LoginNames.AnyAsync(l => l.Username == mobile))
+        // only a live login blocks the number; a deleted RO's old login does not
+        if (await UsernameTaken(mobile))
             return Conflict(new { message = "A login with this mobile number already exists." });
 
         var generated = string.IsNullOrWhiteSpace(req.Password);
@@ -62,6 +87,9 @@ public class AgentsController(AppDbContext db) : ControllerBase
         };
 
         await using var tx = await db.Database.BeginTransactionAsync();
+
+        await ReleaseUsernameAsync(mobile);                // frees the number if a deleted RO still holds it
+
         db.Agents.Add(a);
         await db.SaveChangesAsync();                       // gives a.Id (and AgentCode)
 
@@ -109,8 +137,9 @@ public class AgentsController(AppDbContext db) : ControllerBase
         {
             if (login.Username != mobile)
             {
-                if (await db.LoginNames.AnyAsync(l => l.Id != login.Id && l.Username == mobile))
+                if (await UsernameTaken(mobile, login.Id))
                     return Conflict(new { message = "Another login already uses this mobile number." });
+                await ReleaseUsernameAsync(mobile);        // a deleted RO's old login may still hold it
                 login.Username = mobile;
             }
             login.FullName = a.Name;
@@ -123,7 +152,8 @@ public class AgentsController(AppDbContext db) : ControllerBase
         await db.SaveChangesAsync(); return NoContent();
     }
 
-    // Soft-deletes the RO (IsDeleted = true, IsActive = false) and disables their login
+    // Soft-deletes the RO (IsDeleted = true, IsActive = false), disables their login
+    // and releases the mobile number (the login username) so the number can be registered again.
     [HttpDelete("{id:int}")]
     public async Task<IActionResult> Delete(int id)
     {
@@ -137,6 +167,9 @@ public class AgentsController(AppDbContext db) : ControllerBase
         if (login != null)
         {
             login.IsActive = false;
+            // rename the username so the mobile number is free for a new RO (the row is kept for history)
+            if (!login.Username.Contains("~deleted"))
+                login.Username = $"{login.Username}~deleted{id}";
         }
 
         db.AuditLogs.Add(new AuditLog
@@ -178,12 +211,14 @@ public class AgentsController(AppDbContext db) : ControllerBase
         if (a is null) return NotFound();
         if (await db.LoginNames.AnyAsync(l => l.AgentId == id))
             return Conflict(new { message = "This agent already has a login." });
-        if (await db.LoginNames.AnyAsync(l => l.Username == a.Mobile))
+        if (await UsernameTaken(a.Mobile))
             return Conflict(new { message = "A login with this mobile number already exists." });
 
         var generated = string.IsNullOrWhiteSpace(body?.Password);
         var password = generated ? GenerateTempPassword() : body!.Password!;
         if (password.Length < 6) return BadRequest(new { message = "Password must be at least 6 characters." });
+
+        await ReleaseUsernameAsync(a.Mobile);              // a deleted RO's old login may still hold the number
 
         db.LoginNames.Add(new LoginNames
         {

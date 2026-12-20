@@ -69,6 +69,15 @@ public class QuotationsController(AppDbContext db) : ControllerBase
         if (d.AdvanceAmount > grand) return BadRequest(new { message = "Advance cannot exceed the total payable." });
         if (!await db.Customers.AnyAsync(c => c.Id == d.CustomerId)) return NotFound();
 
+        // only one active quotation per customer: edit the existing one instead
+        // (a deleted quotation is soft-deleted, so it does not block a new one)
+        var existingNo = await db.Quotations
+            .Where(x => x.CustomerId == d.CustomerId && !x.IsDeleted)
+            .Select(x => x.QuotationNo)
+            .FirstOrDefaultAsync();
+        if (existingNo != null)
+            return Conflict(new { message = $"This customer already has quotation {existingNo}. Please edit that quotation instead of creating a new one." });
+
         // the quotation plot is a MidcPlotRecords row, and it must be the one saved on the customer
         if (d.MidcPlotRecordId != null &&
             !await db.Customers.AnyAsync(c => c.Id == d.CustomerId && c.MidcPlotRecordId == d.MidcPlotRecordId))
@@ -109,7 +118,17 @@ public class QuotationsController(AppDbContext db) : ControllerBase
         db.Quotations.Add(q);
         var cust = await db.Customers.FindAsync(d.CustomerId);
         if (cust!.Stage < PipelineStage.QuotationSubmitted) cust.Stage = PipelineStage.QuotationSubmitted;
-        await db.SaveChangesAsync();
+
+        try
+        {
+            await db.SaveChangesAsync();
+        }
+        catch (DbUpdateException)
+        {
+            // the unique index (one active quotation per customer) caught a double-click / simultaneous save
+            return Conflict(new { message = "This customer already has a quotation. Please edit that quotation instead of creating a new one." });
+        }
+
         await db.Entry(q).ReloadAsync();                       // read DB-computed columns
         return Ok(q);
     }
@@ -225,10 +244,8 @@ public class QuotationsController(AppDbContext db) : ControllerBase
     [HttpPost("{id:int}/payments")]
     public async Task<IActionResult> AddPayment(int id, PaymentCreate d)
     {
-        //var q = await db.Quotations.Include(x => x.Payments).FirstOrDefaultAsync(x => x.Id == id && !x.IsDeleted);
-        //if (q is null) return NotFound();
         var q = await db.Quotations.Include(x => x.Payments).Include(x => x.Customer)
-    .FirstOrDefaultAsync(x => x.Id == id && !x.IsDeleted);
+            .FirstOrDefaultAsync(x => x.Id == id && !x.IsDeleted);
         if (q is null || (IsAgent && q.Customer?.AgentId != MyAgentId)) return NotFound();
         var outstanding = q.GrandTotal - q.AdvanceAmount - q.Payments.Sum(p => p.Amount);
         if (d.Amount <= 0 || d.Amount > outstanding) return BadRequest(new { message = $"Amount must be between 0 and {outstanding:N2}." });
