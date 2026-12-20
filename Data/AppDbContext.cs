@@ -60,7 +60,7 @@ public class AppDbContext : DbContext
         b.Entity<AuditLog>().ToTable("AuditLogs");
         b.Entity<DocumentFile>().ToTable("Documents");
         b.Entity<CustomerRequirements>().ToTable("CustomerRequirements");
-
+        b.Entity<Customer>().HasQueryFilter(c => c.IsActive);
         b.Entity<Customer>()
     .HasOne(c => c.MidcLocation)
     .WithMany()

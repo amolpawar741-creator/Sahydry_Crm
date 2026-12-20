@@ -13,7 +13,9 @@ public class CustomersController(AppDbContext db) : ControllerBase
     bool IsAgent => User.IsInRole("Agent");
     // -1 matches no customer, so a token without the claim fails safe (sees nothing)
     int MyAgentId => int.TryParse(User.FindFirst("agentId")?.Value, out var id) ? id : -1;
-    bool CanAccess(Customer c) => !IsAgent || c.AgentId == MyAgentId;
+    bool CanAccess(Customer c) => c.IsActive && (!IsAgent || c.AgentId == MyAgentId);
+    //bool CanAccess(Customer c) => !IsAgent || c.AgentId == MyAgentId;
+
 
     // The form sends only MidcPlotRecordId. Plot number and area are not stored on the customer.
     // Returns false when the chosen plot record no longer exists.
@@ -32,7 +34,8 @@ public class CustomersController(AppDbContext db) : ControllerBase
 
     IQueryable<Customer> Filter(string? search, PipelineStage? stage, int? agentId, string? district)
     {
-        var q = db.Customers.AsNoTracking().AsQueryable();
+        //var q = db.Customers.AsNoTracking().AsQueryable();
+        var q = db.Customers.AsNoTracking().Where(c => c.IsActive);
 
         // an agent only ever sees their own customers; the agentId query param is ignored for them
         if (IsAgent) { var me = MyAgentId; q = q.Where(c => c.AgentId == me); }
@@ -81,7 +84,8 @@ public class CustomersController(AppDbContext db) : ControllerBase
     [HttpPost]
     public async Task<ActionResult<Customer>> Create(Customer c)
     {
-        if (await db.Customers.AnyAsync(x => x.Mobile == c.Mobile && x.CompanyName == c.CompanyName))
+        //if (await db.Customers.AnyAsync(x => x.Mobile == c.Mobile && x.CompanyName == c.CompanyName))
+        if (await db.Customers.AnyAsync(x => x.IsActive && x.Mobile == c.Mobile && x.CompanyName == c.CompanyName))         
             return Conflict(new { message = "A customer with this company and mobile already exists." });
         c.Id = 0; c.Agent = null; c.Stage = PipelineStage.NewEnquiry; c.CreatedAt = DateTime.UtcNow;
         if (IsAgent) c.AgentId = MyAgentId;      // an agent's new customer is always theirs
@@ -127,6 +131,18 @@ public class CustomersController(AppDbContext db) : ControllerBase
         });
         db.AuditLogs.Add(new AuditLog { UserName = User.Identity?.Name, Action = "Update", Entity = "Customer", EntityId = id });
         await db.SaveChangesAsync(); return NoContent();
+    }
+    // soft delete: the row stays in the database with IsActive = 0
+    [HttpDelete("{id:int}")]
+    public async Task<IActionResult> Delete(int id)
+    {
+        var e = await db.Customers.FindAsync(id);
+        if (e is null || !CanAccess(e)) return NotFound();
+
+        e.IsActive = false;
+        db.AuditLogs.Add(new AuditLog { UserName = User.Identity?.Name, Action = "Delete", Entity = "Customer", EntityId = id, Details = e.CompanyName });
+        await db.SaveChangesAsync();
+        return NoContent();
     }
 
     [HttpPatch("{id:int}/stage")]

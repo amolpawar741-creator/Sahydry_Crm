@@ -88,6 +88,7 @@ public class Customer
     public decimal PlotValue { get; set; }
     public decimal ConsultancyFee { get; set; }
     public string? PaymentSchedule { get; set; }
+    public bool IsActive { get; set; } = true;     // false = deleted (soft delete)
 }
 
 public class MidcLocation
