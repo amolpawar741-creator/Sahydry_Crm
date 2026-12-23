@@ -346,4 +346,96 @@ public class CustomerFollowUpsController(AppDbContext db) : ControllerBase
         });
         return Ok(new { items, total, page, pageSize });
     }
+    [HttpGet("agents-summary"), Authorize(Roles = "Admin")]
+    public async Task<IActionResult> AgentsSummary([FromQuery] DateTime? from, [FromQuery] DateTime? to)
+    {
+        var today = IstNow().Date;
+        var tomorrow = today.AddDays(1);
+        var start = (from ?? today.AddDays(-29)).Date;
+        var end = (to ?? today).Date.AddDays(1);                 // "to" is inclusive
+
+        var agents = await db.Agents.AsNoTracking().Where(a => !a.IsDeleted)
+            .Select(a => new { a.Id, a.AgentCode, a.Name, a.IsActive })
+            .ToListAsync();
+
+        // what each RO did in the period
+        var done = (await db.FollowUps.AsNoTracking()
+            .Where(f => f.AgentId != null && f.FollowUpDate >= start && f.FollowUpDate < end && f.Customer!.IsActive)
+            .GroupBy(f => f.AgentId!.Value)
+            .Select(g => new
+            {
+                AgentId = g.Key,
+                Total = g.Count(),
+                Calls = g.Count(f => f.Type == FollowUpType.Call || f.Type == FollowUpType.WhatsApp || f.Type == FollowUpType.Email),
+                Meetings = g.Count(f => f.Type == FollowUpType.Meeting),
+                Visits = g.Count(f => f.Type == FollowUpType.SiteVisit),
+                Customers = g.Select(f => f.CustomerId).Distinct().Count(),
+                Commitments = g.Count(f => f.Commitment != null && f.Commitment != "")
+            })
+            .ToListAsync()).ToDictionary(x => x.AgentId);
+
+        // the latest activity of each RO, whatever the period
+        var last = (await db.FollowUps.AsNoTracking()
+            .Where(f => f.AgentId != null)
+            .GroupBy(f => f.AgentId!.Value)
+            .Select(g => new { AgentId = g.Key, At = g.Max(f => f.FollowUpDate) })
+            .ToListAsync()).ToDictionary(x => x.AgentId, x => x.At);
+
+        // what is pending on each RO's customers right now
+        var pending = (await db.Customers.AsNoTracking()
+            .Where(c => c.AgentId != null && !c.IsLost && c.Stage < PipelineStage.Completed)
+            .GroupBy(c => c.AgentId!.Value)
+            .Select(g => new
+            {
+                AgentId = g.Key,
+                Active = g.Count(),
+                Overdue = g.Count(c => c.NextFollowUpDate < today),
+                DueToday = g.Count(c => c.NextFollowUpDate >= today && c.NextFollowUpDate < tomorrow),
+                NotContacted = g.Count(c => c.LastContactedAt == null && c.NextFollowUpDate == null)
+            })
+            .ToListAsync()).ToDictionary(x => x.AgentId);
+
+        var items = agents.Select(a =>
+        {
+            done.TryGetValue(a.Id, out var d);
+            pending.TryGetValue(a.Id, out var p);
+            DateTime? lastAt = last.TryGetValue(a.Id, out var l) ? l : null;
+            return new
+            {
+                agentId = a.Id,
+                a.AgentCode,
+                a.Name,
+                a.IsActive,
+                activeCustomers = p?.Active ?? 0,
+                followUps = d?.Total ?? 0,
+                calls = d?.Calls ?? 0,
+                meetings = d?.Meetings ?? 0,
+                siteVisits = d?.Visits ?? 0,
+                customersContacted = d?.Customers ?? 0,
+                commitments = d?.Commitments ?? 0,
+                overdue = p?.Overdue ?? 0,
+                dueToday = p?.DueToday ?? 0,
+                notContacted = p?.NotContacted ?? 0,
+                lastActivityAt = lastAt
+            };
+        }).OrderByDescending(x => x.followUps).ThenBy(x => x.Name).ToList();
+
+        return Ok(new
+        {
+            from = start,
+            to = end.AddDays(-1),
+            agents = items,
+            totals = new
+            {
+                followUps = items.Sum(x => x.followUps),
+                calls = items.Sum(x => x.calls),
+                meetings = items.Sum(x => x.meetings),
+                siteVisits = items.Sum(x => x.siteVisits),
+                customersContacted = items.Sum(x => x.customersContacted),
+                commitments = items.Sum(x => x.commitments),
+                overdue = items.Sum(x => x.overdue),
+                dueToday = items.Sum(x => x.dueToday)
+            }
+        });
+    }
 }
