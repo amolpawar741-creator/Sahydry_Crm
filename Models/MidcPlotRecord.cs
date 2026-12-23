@@ -31,7 +31,9 @@ namespace ShaydreCrm.Api.Models
         public DateTime LastSyncedAt { get; set; } = DateTime.UtcNow;
         public double? AreaSqm { get; set; }
         public double? RatePerSqm { get; set; }
+        public double? Latitude { get; set; }
+        public double? Longitude { get; set; }
 
-        
+
     }
 }

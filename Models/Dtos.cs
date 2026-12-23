@@ -27,3 +27,14 @@ public record DashboardDto(int TotalAgents, int TotalCustomers, int NewThisMonth
     int MousSigned, int ApplicationsSubmitted, int PlotsAllotted, decimal Revenue, decimal Outstanding,
     List<AgentPerformanceRow> Agents, List<LabelValue> EnquiryTrend, List<LabelValue> MidcDemand);
 public record LabelValue(string Label, int Value);
+public record FollowUpSave(
+    int CustomerId,
+    DateTime? FollowUpDate,
+    FollowUpType Type,
+    string Summary,
+    string? CustomerResponse,
+    string? Commitment,
+    PipelineStage? StageAfter,
+    string? NextAction,
+    DateTime? NextFollowUpDate,
+    string? Remarks);

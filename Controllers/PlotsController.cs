@@ -10,8 +10,6 @@ public class PlotsController(AppDbContext db, ILogger<PlotsController> log) : Co
 {
     private const string NoDistrict = "District not set";
 
-    // The district / area list changes only when a sync or a manual plot runs, so keep it in memory
-    // for a few minutes instead of scanning MidcPlotRecords on every dropdown load.
     static List<(string District, string Area)>? _cache;
     static DateTime _cacheAt;
     static readonly SemaphoreSlim _cacheGate = new(1, 1);
@@ -34,15 +32,12 @@ public class PlotsController(AppDbContext db, ILogger<PlotsController> log) : Co
 
     private async Task<List<(string District, string Area)>> LoadDistrictAreasAsync()
     {
-        db.Database.SetCommandTimeout(TimeSpan.FromSeconds(120));   // default is 30 s; a busy / remote database can need longer
-        // "?? ''" is translated to COALESCE, so rows with NULL text columns no longer crash the query (500)
+        db.Database.SetCommandTimeout(TimeSpan.FromSeconds(120));
         var pairs = await db.MidcPlotRecords.AsNoTracking()
             .Where(r => r.IndustrialArea != null && r.IndustrialArea != "")
             .Select(r => new { District = r.District ?? "", IndustrialArea = r.IndustrialArea ?? "" })
             .Distinct().ToListAsync();
 
-        // The district / industry-area master tables are only a fallback for rows whose District is blank.
-        // If those tables are missing or differ from the model, skip the fallback instead of failing with a 500.
         var lookup = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         try
         {
@@ -87,10 +82,19 @@ public class PlotsController(AppDbContext db, ILogger<PlotsController> log) : Co
             .Select(x => x.Area)));
     }
 
-    // GIS link for one plot (same format the GIS sync writes)
-    static string GisLink(string? iaCode, string? propertyId) =>
-        string.IsNullOrEmpty(iaCode) || string.IsNullOrEmpty(propertyId) ? ""
-            : $"https://gis.midcindia.org/MIDCGISPortal/?IACode={iaCode}&PropertyId={Uri.EscapeDataString(propertyId)}";
+    // Builds https://midcindia.org... safely
+    private static string BuildGisUrl(string? iaCode, string? propertyId)
+    {
+        if (string.IsNullOrWhiteSpace(iaCode) || string.IsNullOrWhiteSpace(propertyId))
+            return "";
+
+        var ub = new UriBuilder("https", "gis.midcindia.org")
+        {
+            Path = "/MIDCGISPortal/",
+            Query = $"IACode={Uri.EscapeDataString(iaCode.Trim())}&PropertyId={Uri.EscapeDataString(propertyId.Trim())}"
+        };
+        return ub.Uri.ToString();
+    }
 
     // Every item is a real MidcPlotRecords row, so the Id can be saved on the customer / quotation.
     [HttpGet("plot-options/plots")]
@@ -100,7 +104,10 @@ public class PlotsController(AppDbContext db, ILogger<PlotsController> log) : Co
         if (string.IsNullOrEmpty(area)) return Ok(Array.Empty<object>());
 
         var rows = await db.MidcPlotRecords.AsNoTracking()
-            .Where(r => r.IndustrialArea == area && r.PlotNumber != "")
+            .Where(r => r.IndustrialArea != null
+                     && r.IndustrialArea.Trim() == area
+                     && r.PlotNumber != null
+                     && r.PlotNumber.Trim() != "")
             .Select(r => new
             {
                 r.Id,
@@ -109,27 +116,34 @@ public class PlotsController(AppDbContext db, ILogger<PlotsController> log) : Co
                 PropertyId = r.PropertyId ?? "",
                 GisUrl = r.GisUrl ?? "",
                 r.AreaSqm,
-                r.RatePerSqm
+                r.RatePerSqm,
+                r.Latitude,
+                r.Longitude
             })
             .ToListAsync();
 
-        // one entry per plot number. The Id comes from the row with the most data, but the GIS link,
-        // area and rate are taken from ANY row of that plot, so a duplicate row that has the link is not lost.
         var result = rows
             .GroupBy(r => r.PlotNumber.Trim(), StringComparer.OrdinalIgnoreCase)
             .Select(g =>
             {
                 var best = g
                     .OrderByDescending(x => (x.AreaSqm > 0 ? 1 : 0) + (x.RatePerSqm > 0 ? 1 : 0)
-                                          + (!string.IsNullOrEmpty(x.GisUrl) || !string.IsNullOrEmpty(x.PropertyId) ? 1 : 0))
+                                          + (!string.IsNullOrEmpty(x.GisUrl) || !string.IsNullOrEmpty(x.PropertyId) ? 1 : 0)
+                                          + (x.Latitude != null && x.Longitude != null ? 1 : 0))
                     .ThenBy(x => x.Id)
                     .First();
 
-                string gis = g.Select(x => x.GisUrl).FirstOrDefault(u => !string.IsNullOrEmpty(u))
-                    ?? g.Select(x => GisLink(x.IaCode, x.PropertyId)).FirstOrDefault(u => u != "")
+                string validStoredGis = g.Select(x => x.GisUrl)
+                    .FirstOrDefault(u => !string.IsNullOrEmpty(u) && u.Contains("/MIDCGISPortal/", StringComparison.OrdinalIgnoreCase))
                     ?? "";
+
+                string gis = validStoredGis != ""
+                    ? validStoredGis
+                    : g.Select(x => BuildGisUrl(x.IaCode, x.PropertyId)).FirstOrDefault(u => u != "") ?? "";
+
                 double? areaSqm = g.Select(x => x.AreaSqm).FirstOrDefault(v => v > 0);
                 double? rate = g.Select(x => x.RatePerSqm).FirstOrDefault(v => v > 0);
+                var coords = g.FirstOrDefault(x => x.Latitude != null && x.Longitude != null);
 
                 return new
                 {
@@ -137,7 +151,9 @@ public class PlotsController(AppDbContext db, ILogger<PlotsController> log) : Co
                     PlotNumber = best.PlotNumber.Trim(),
                     GisUrl = gis == "" ? null : gis,
                     AreaSqm = areaSqm,
-                    RatePerSqm = rate
+                    RatePerSqm = rate,
+                    Latitude = coords?.Latitude,
+                    Longitude = coords?.Longitude
                 };
             })
             .OrderBy(x => x.PlotNumber, StringComparer.OrdinalIgnoreCase)
@@ -146,7 +162,6 @@ public class PlotsController(AppDbContext db, ILogger<PlotsController> log) : Co
         return Ok(result);
     }
 
-    // Area and rate are not provided by the MIDC sync, so staff can enter them here once.
     public record MidcRecordUpdate(double? AreaSqm, double? RatePerSqm);
 
     [HttpPut("plot-options/records/{id:int}")]
@@ -160,8 +175,6 @@ public class PlotsController(AppDbContext db, ILogger<PlotsController> log) : Co
         return Ok(new { r.Id, r.PlotNumber, r.AreaSqm, r.RatePerSqm });
     }
 
-    // TEMPORARY diagnostic: GET /api/plot-options/diagnose  (Admin only). Runs each database step on its own and
-    // reports time + the real error message, so you can see exactly which table / query fails. Delete when fixed.
     [HttpGet("plot-options/diagnose"), Authorize(Roles = "Admin")]
     public async Task<IActionResult> Diagnose()
     {
@@ -230,7 +243,6 @@ public class PlotsController(AppDbContext db, ILogger<PlotsController> log) : Co
         db.MidcLocations.Add(l);
         await SyncDistrictAndAreaAsync(l);
 
-        // a manually typed plot also gets a MidcPlotRecords row so it can be selected on forms
         if (!string.IsNullOrWhiteSpace(l.Phase) &&
             !await db.MidcPlotRecords.AnyAsync(r => r.IndustrialArea == l.IndustrialArea && r.PlotNumber == l.Phase))
         {
@@ -280,9 +292,7 @@ public class PlotsController(AppDbContext db, ILogger<PlotsController> log) : Co
             db.IndustryAreas.Add(new IndustryArea { Name = areaName, DistrictId = district.Id, IsActive = true });
     }
 
-    // ---------- Plots (the list behind the "MIDC plots" screen) ----------
-    // Returns FLAT rows (location is the MIDC name as text, totalValue is area x rate), which is what the
-    // Plot search table expects. Returning the Plot entity put a whole object in "location" -> [object Object].
+    // ---------- Plots ----------
     [HttpGet("plots")]
     public async Task<IActionResult> Plots(string? district, string? search, PlotStatus? status, int? locationId,
         string? category, decimal? minArea, decimal? maxArea)
@@ -322,7 +332,6 @@ public class PlotsController(AppDbContext db, ILogger<PlotsController> log) : Co
             })
             .ToListAsync();
 
-        // status as its name (e.g. "VerificationPending"), same as the customer match list returns it
         return Ok(rows.Select(r => new
         {
             r.Id,

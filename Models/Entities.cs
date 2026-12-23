@@ -156,6 +156,7 @@ public class FollowUp
     public FollowUpType Type { get; set; }
     [Required] public string Summary { get; set; } = "";
     public string? CustomerResponse { get; set; }
+    public string? Commitment { get; set; }
     public PipelineStage StageAfter { get; set; }
     public string? NextAction { get; set; }
     public DateTime? NextFollowUpDate { get; set; }

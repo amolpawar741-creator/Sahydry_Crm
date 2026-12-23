@@ -39,6 +39,20 @@ namespace ShaydreCrm.Api.Controllers
         private static string Key(string? area, string? plot) =>
             $"{(area ?? "").Trim()}|{(plot ?? "").Trim()}".ToLowerInvariant();
 
+        // Builds https://midcindia.org... safely
+        private static string BuildGisUrl(string? iaCode, string? propertyId)
+        {
+            if (string.IsNullOrWhiteSpace(iaCode) || string.IsNullOrWhiteSpace(propertyId))
+                return "";
+
+            var ub = new UriBuilder("https", "gis.midcindia.org")
+            {
+                Path = "/MIDCGISPortal/",
+                Query = $"IACode={Uri.EscapeDataString(iaCode.Trim())}&PropertyId={Uri.EscapeDataString(propertyId.Trim())}"
+            };
+            return ub.Uri.ToString();
+        }
+
         // POST: api/midc/sync -> starts the pull in the background (a full sync takes minutes)
         [HttpPost("sync")]
         public IActionResult StartSync()
@@ -54,7 +68,7 @@ namespace ShaydreCrm.Api.Controllers
         }
 
         // POST: api/midc/sync-gis -> adds vacant plots from the GIS portal that the land bank does not list
-        // and fills in area / rate / GIS link on plots that are missing them
+        // and fills in area / rate / GIS link / latitude / longitude on plots that are missing them
         [HttpPost("sync-gis")]
         public IActionResult StartGisSync()
         {
@@ -83,26 +97,28 @@ namespace ShaydreCrm.Api.Controllers
                 // plots already saved: key -> which details the row already has
                 status.Message = "Checking saved plots...";
                 var saved = (await db.MidcPlotRecords.AsNoTracking()
-                        .Select(x => new { x.IaCode, x.PlotNumber, x.PropertyId, x.AreaSqm, x.RatePerSqm }).ToListAsync())
+                        .Select(x => new { x.IaCode, x.PlotNumber, x.PropertyId, x.GisUrl, x.AreaSqm, x.RatePerSqm, x.Latitude, x.Longitude })
+                        .ToListAsync())
                     .GroupBy(x => $"{x.IaCode}|{(x.PlotNumber ?? "").Trim().ToLowerInvariant()}")
                     .ToDictionary(g => g.Key, g => (
-                        HasLink: g.Any(x => !string.IsNullOrEmpty(x.PropertyId)),
+                        HasLink: g.Any(x => !string.IsNullOrEmpty(x.PropertyId) && !string.IsNullOrEmpty(x.GisUrl) && x.GisUrl.Contains("/MIDCGISPortal/", StringComparison.OrdinalIgnoreCase)),
                         HasArea: g.Any(x => x.AreaSqm != null),
-                        HasRate: g.Any(x => x.RatePerSqm != null)));
+                        HasRate: g.Any(x => x.RatePerSqm != null),
+                        HasCoords: g.Any(x => x.Latitude != null && x.Longitude != null)));
 
                 var plots = await gis.GetVacantPlotsAsync(m => status.Message = m);
 
-                // only plots that are new, or that still lack a GIS link / area / rate, are processed
+                // only plots that are new, or that still lack a valid GIS link / area / rate / coordinates, are processed
                 var todo = plots.Where(p =>
                 {
                     if (!saved.TryGetValue($"{p.IaCode}|{p.PlotNumber.ToLowerInvariant()}", out var s)) return true;
                     return (!s.HasLink && !string.IsNullOrEmpty(p.PropertyId))
                         || (!s.HasArea && p.Area > 0)
-                        || (!s.HasRate && p.Rate > 0);
+                        || (!s.HasRate && p.Rate > 0)
+                        || (!s.HasCoords && p.Latitude != null && p.Longitude != null);
                 }).ToList();
                 int skipped = plots.Count - todo.Count;
                 var groups = todo.GroupBy(p => p.IaCode).ToList();
-                // only look for rows without an area code when such rows exist (keeps the per-area query on the index)
                 bool hasBlankCode = await db.MidcPlotRecords.AnyAsync(x => x.IaCode == null || x.IaCode == "");
 
                 foreach (var g in groups)
@@ -112,15 +128,12 @@ namespace ShaydreCrm.Api.Controllers
                     areaInfo.TryGetValue(g.Key, out var info);
                     string guessArea = info?.IaName is { Length: > 0 } nm ? nm : g.First().IaName;
 
-                    // rows of this area: matched by area code, or (when a land-bank row has no code) by area name,
-                    // so the GIS link lands on the row that is already there instead of a duplicate
                     var existing = await (hasBlankCode
                         ? db.MidcPlotRecords.Where(x => x.IaCode == code || ((x.IaCode == null || x.IaCode == "") && x.IndustrialArea == guessArea))
                         : db.MidcPlotRecords.Where(x => x.IaCode == code)).ToListAsync();
                     var byPlot = existing.GroupBy(x => (x.PlotNumber ?? "").Trim().ToLowerInvariant())
                         .ToDictionary(k => k.Key, k => k.First());
 
-                    // keep the land bank's spelling when we already have it
                     var known = existing.FirstOrDefault();
                     string area = known?.IndustrialArea ?? guessArea;
                     string district = !string.IsNullOrEmpty(known?.District) ? known!.District
@@ -132,8 +145,7 @@ namespace ShaydreCrm.Api.Controllers
                     {
                         string key = p.PlotNumber.ToLowerInvariant();
                         if (added.Contains(key)) continue;
-                        string gisUrl = string.IsNullOrEmpty(p.PropertyId) ? ""
-                            : $"https://gis.midcindia.org/MIDCGISPortal/?IACode={p.IaCode}&PropertyId={Uri.EscapeDataString(p.PropertyId)}";
+                        string gisUrl = BuildGisUrl(code, p.PropertyId);
 
                         if (byPlot.TryGetValue(key, out var e))
                         {
@@ -141,15 +153,20 @@ namespace ShaydreCrm.Api.Controllers
                             if (string.IsNullOrEmpty(e.IaCode)) { e.IaCode = code; changed = true; }
                             if (string.IsNullOrEmpty(e.PropertyId) && !string.IsNullOrEmpty(p.PropertyId))
                             {
-                                e.PropertyId = p.PropertyId; e.GisUrl = gisUrl; changed = true;
+                                e.PropertyId = p.PropertyId;
+                                e.GisUrl = gisUrl;
+                                changed = true;
                             }
-                            else if (string.IsNullOrEmpty(e.GisUrl) && !string.IsNullOrEmpty(e.PropertyId))
+                            else if (!string.IsNullOrEmpty(e.PropertyId) &&
+                                     (string.IsNullOrEmpty(e.GisUrl) || !e.GisUrl.Contains("/MIDCGISPortal/", StringComparison.OrdinalIgnoreCase)))
                             {
-                                e.GisUrl = $"https://gis.midcindia.org/MIDCGISPortal/?IACode={code}&PropertyId={Uri.EscapeDataString(e.PropertyId)}";
+                                e.GisUrl = BuildGisUrl(code, e.PropertyId);
                                 changed = true;
                             }
                             if (e.AreaSqm == null && p.Area > 0) { e.AreaSqm = p.Area; changed = true; }
                             if (e.RatePerSqm == null && p.Rate > 0) { e.RatePerSqm = p.Rate; changed = true; }
+                            if (e.Latitude == null && p.Latitude != null) { e.Latitude = p.Latitude; changed = true; }
+                            if (e.Longitude == null && p.Longitude != null) { e.Longitude = p.Longitude; changed = true; }
 
                             if (changed)
                             {
@@ -172,6 +189,8 @@ namespace ShaydreCrm.Api.Controllers
                             GisUrl = gisUrl,
                             AreaSqm = p.Area > 0 ? p.Area : null,
                             RatePerSqm = p.Rate > 0 ? p.Rate : null,
+                            Latitude = p.Latitude,
+                            Longitude = p.Longitude,
                             LastSyncedAt = DateTime.UtcNow
                         });
                         status.Inserted++;
@@ -184,8 +203,6 @@ namespace ShaydreCrm.Api.Controllers
 
                 // fill blank regional office / district on saved rows (does nothing when none are blank)
                 status.Message = "Filling regional offices...";
-                // these updates scan the whole table once per area and lock rows, which made the other screens hang,
-                // so they only run when some row is actually blank
                 bool blankOffice = await db.MidcPlotRecords.AnyAsync(x => x.RegionalOffice == null || x.RegionalOffice == "");
                 bool blankDistrict = await db.MidcPlotRecords.AnyAsync(x => x.District == null || x.District == "");
                 foreach (var a in areaInfo.Values)
@@ -255,8 +272,6 @@ namespace ShaydreCrm.Api.Controllers
                             continue;
                         }
 
-                        // The land bank does not carry GIS details, so an empty value from it must NEVER
-                        // overwrite a GIS link / property id / area code that the GIS sync already saved.
                         bool changed =
                                (!string.IsNullOrEmpty(item.IaCode) && e.IaCode != item.IaCode)
                             || (!string.IsNullOrEmpty(item.PropertyId) && e.PropertyId != item.PropertyId)
@@ -274,8 +289,8 @@ namespace ShaydreCrm.Api.Controllers
                     }
 
                     await db.SaveChangesAsync();
-                    db.ChangeTracker.Clear();       // release this district's rows
-                    status.PagesRead++;             // counts districts done
+                    db.ChangeTracker.Clear();
+                    status.PagesRead++;
                     await Task.Delay(500);
                 }
 
@@ -298,7 +313,6 @@ namespace ShaydreCrm.Api.Controllers
         [HttpGet("summary")]
         public async Task<IActionResult> GetSummary()
         {
-            // grouped by area code (a short key) so the query stays light on the shared database
             var areas = await _context.MidcPlotRecords.AsNoTracking()
                 .GroupBy(x => x.IaCode)
                 .Select(g => new
