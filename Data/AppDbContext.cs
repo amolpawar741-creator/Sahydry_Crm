@@ -22,6 +22,9 @@ public class AppDbContext : DbContext
     public DbSet<MouLink> MouLinks => Set<MouLink>();
     public DbSet<MidcPlotRecords> MidcPlotRecords { get; set; }
 
+    public DbSet<RegionalOffice> RegionalOffices => Set<RegionalOffice>();
+    public DbSet<MidcAreaDetail> MidcAreaDetails => Set<MidcAreaDetail>();
+
 
     protected override void ConfigureConventions(ModelConfigurationBuilder c) =>
         c.Properties<decimal>().HavePrecision(14, 2);
