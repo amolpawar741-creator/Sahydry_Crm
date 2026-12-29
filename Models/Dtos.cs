@@ -20,8 +20,19 @@ public record CustomerRow(
     int? AgentId, string? AgentName,
     PipelineStage Stage, bool IsLost, DateTime? NextFollowUpDate, DateTime? LastContactedAt);
 
-public record AgentPerformanceRow(int AgentId, string AgentCode, string Name, int TotalEnquiries, int ActiveCustomers,
-    int CompletedDeals, int Calls, int Meetings, int SiteVisits, decimal Revenue);
+public record AgentPerformanceRow(
+    int AgentId,
+    string AgentCode,
+    string Name,
+    int TotalEnquiries,
+    int ActiveCustomers,
+    int CompletedDeals,
+    int Calls,
+    int Meetings,
+    int SiteVisits,
+    decimal Revenue,
+    string? PhotoUrl = null);
+
 public record DashboardDto(int TotalAgents, int TotalCustomers, int NewThisMonth, int ActiveCustomers, int ActiveRequirements,
     int TodayFollowUps, int OverdueFollowUps, int MeetingsThisMonth, int SiteVisitsThisMonth, int Quotations,
     int MousSigned, int ApplicationsSubmitted, int PlotsAllotted, decimal Revenue, decimal Outstanding,

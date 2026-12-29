@@ -177,7 +177,7 @@ public class AgentsController(AppDbContext db, IWebHostEnvironment env) : Contro
         var folder = Path.Combine(webRoot, "uploads", "agents");
         Directory.CreateDirectory(folder);
 
-        if (!string.IsNullOrWhiteSpace(agent.PhotoUrl))
+        if (!string.IsNullOrWhiteSpace(agent.PhotoUrl) && agent.PhotoUrl.StartsWith("/uploads/", StringComparison.OrdinalIgnoreCase))
         {
             var oldPath = Path.Combine(webRoot, agent.PhotoUrl.TrimStart('/').Replace('/', Path.DirectorySeparatorChar));
             if (System.IO.File.Exists(oldPath))
@@ -380,7 +380,8 @@ public static class AgentStats
                 f1.GetValueOrDefault(a.Id)?.Calls ?? 0,
                 f1.GetValueOrDefault(a.Id)?.Meet ?? 0,
                 f1.GetValueOrDefault(a.Id)?.Site ?? 0,
-                roRevenue
+                roRevenue,
+                a.PhotoUrl
             );
         })
         .OrderByDescending(r => r.TotalEnquiries)
