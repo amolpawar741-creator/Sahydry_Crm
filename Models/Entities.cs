@@ -39,6 +39,8 @@ public class Agent
     public bool IsActive { get; set; } = true;
     public bool IsDeleted { get; set; } = false;
     public string? CommissionTerms { get; set; }
+    public string? PhotoUrl { get; set; }
+
 }
 
 public class Customer
